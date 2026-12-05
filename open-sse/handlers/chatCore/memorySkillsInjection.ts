@@ -150,10 +150,15 @@ export async function injectMemoryAndSkills({
         toMemoryRetrievalConfig(memorySettings, { query: lastUserQuery })
       );
       if (memories.length > 0) {
-        // #3890: when the client uses prompt caching (cache_control breakpoints), inject
-        // memory cache-safely (before the last user message) so the per-query memory text
-        // does not poison the cacheable prefix and force a cache miss on every turn.
-        const cacheSafe = detectCachingContext(body, { provider, targetFormat }).hasCacheControl;
+        // llama.cpp caches the matching token prefix without cache_control markers.
+        // Keep per-query memory near the current turn so earlier history can be reused.
+        const usesLlamaPromptCache =
+          provider === "llama-cpp" &&
+          targetFormat === FORMATS.OPENAI &&
+          body.cache_prompt !== false;
+        const cacheSafe =
+          usesLlamaPromptCache ||
+          detectCachingContext(body, { provider, targetFormat }).hasCacheControl;
         const injected = injectMemory(
           body as Parameters<typeof injectMemory>[0],
           memories,

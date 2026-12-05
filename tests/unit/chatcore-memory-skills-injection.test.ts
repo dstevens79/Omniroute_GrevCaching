@@ -601,3 +601,57 @@ test("mergeInjectedFallbackOwnerNames: no preConversionClientToolNames provided 
 
   assert.deepEqual(result.builtinToolNames, ["omniroute_web_search"]);
 });
+
+test("llama.cpp keeps replayed history ahead of per-turn memory without cache markers", async () => {
+  const { updateSettings } = await import("../../src/lib/db/settings.ts");
+  const { invalidateMemorySettingsCache } = await import("../../src/lib/memory/settings.ts");
+  const { createMemory } = await import("../../src/lib/memory/store.ts");
+
+  await updateSettings({ memoryEnabled: true, memoryStrategy: "recent", skillsEnabled: false });
+  invalidateMemorySettingsCache();
+
+  const owner = "llama-cache-safe-owner";
+  const history = [
+    { role: "system", content: "Stable instructions" },
+    { role: "user", content: "An earlier question" },
+    { role: "assistant", content: "An earlier reply" },
+  ];
+  const model = "Qwen4-35B-A3B-Q5_K_M";
+
+  try {
+    for (const word of ["cobalt", "amber"]) {
+      await createMemory({
+        apiKeyId: owner,
+        sessionId: null,
+        key: "current-project",
+        type: "factual",
+        content: `The ${word} project`,
+        metadata: {},
+        expiresAt: null,
+      });
+
+      const current = { role: "user", content: word };
+      const body = { model, stream: true, messages: [...history, current] };
+      const result = await injectMemoryAndSkills({
+        body,
+        memoryOwnerId: owner,
+        provider: "llama-cpp",
+        effectiveModel: model,
+        sourceFormat: FORMATS.OPENAI,
+        targetFormat: FORMATS.OPENAI,
+        backgroundReason: null,
+        log: null,
+      });
+
+      assert.deepEqual(result.body.messages, [
+        ...history,
+        { role: "system", content: `Memory context: The ${word} project` },
+        current,
+      ]);
+      assert.deepEqual(body.messages, [...history, current]);
+    }
+  } finally {
+    await updateSettings({ memoryEnabled: false, memoryStrategy: "hybrid", skillsEnabled: true });
+    invalidateMemorySettingsCache();
+  }
+});
