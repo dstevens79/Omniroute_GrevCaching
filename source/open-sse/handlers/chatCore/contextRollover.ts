@@ -15,8 +15,8 @@
  * after the rollover (e.g. a retained tail larger than the window) is compacted like any other
  * request instead of being rejected or forwarded oversized.
  *
- * Retrieval is gateway-owned on eligible chat
- * requests that actually archive older messages.
+ * Authenticated OpenAI chat requests can
+ * use gateway retrieval only when the engine creates references.
  *
  * The engine is resolved through the compression engine registry, like every other engine.
  */
@@ -78,6 +78,8 @@ export interface ContextRolloverResult {
 export async function applyContextRollover(input: {
   body: Record<string, unknown>;
   config: ContextRolloverConfig;
+  /** Gateway probes leave ordinary turns on the normal compression path. */
+  requireArchive?: boolean;
   provider: string | null | undefined;
   model: string | null | undefined;
   principalId: string | undefined;
@@ -121,7 +123,7 @@ export async function applyContextRollover(input: {
 
   let currentPromptStats: CompressionStats | null = null;
   const pipeline = input.config.currentPromptPipeline ?? [];
-  if (pipeline.length > 0) {
+  if (pipeline.length > 0 && (!input.requireArchive || archiveStats)) {
     const adapter = adaptBodyForCompression(body);
     const current = await applyCurrentPromptPipeline(adapter.body, pipeline, {
       model: input.model ?? undefined,

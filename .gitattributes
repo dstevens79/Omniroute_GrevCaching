@@ -1,1 +1,4 @@
-*.patch -text
+*.sh text eol=lf
+*.in text eol=lf
+*.cjs text eol=lf
+source/** text eol=lf

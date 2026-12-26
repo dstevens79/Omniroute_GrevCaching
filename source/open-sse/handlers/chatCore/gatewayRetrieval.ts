@@ -86,6 +86,9 @@ function continuation(body: Body, message: Body, state: GatewayRetrieval): Body 
     ? (message.tool_calls.filter((c: Call) => c?.function?.name === name) as Call[])
     : [];
   if (!calls.length) return null;
+  // Never manufacture results for unrelated tools, or silently discard client actions.
+  if (calls.length !== (message.tool_calls as Call[]).length)
+    throw Error("Archive requests must be separate from external tool calls");
   if (++state.rounds > 3 || calls.length > 4 || state.attempts + calls.length > 6)
     throw Error("Archive retrieval limit reached");
   const messages = [...(body.messages as unknown[]), { ...message, tool_calls: calls }];

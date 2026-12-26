@@ -153,11 +153,15 @@ function run(
   messages: Array<{ role: string; content: string }>,
   {
     conversationId,
+    keyEngines,
+    authenticated = true,
     withRetrieveTool = false,
     compressionHeader,
     stream = false,
   }: {
     conversationId?: string;
+    authenticated?: boolean;
+    keyEngines?: string[];
     stream?: boolean;
     withRetrieveTool?: boolean;
     compressionHeader?: string;
@@ -186,7 +190,8 @@ function run(
       body,
       headers,
     },
-    apiKeyInfo: { id: "rollover-test" },
+    ...(authenticated ? { apiKeyInfo: { id: "rollover-test" } } : {}),
+    ...(keyEngines ? { apiKeyInfo: { id: "policy-test", compressionEngines: keyEngines } } : {}),
     userAgent: "unit-test",
     isCombo: false,
     log: { debug() {}, info() {}, warn() {}, error() {} },
@@ -523,4 +528,164 @@ test("private retrieval only reads hashes minted for this request and owner", as
     assert.equal(ctx.state.delivered, 0);
     assert.equal((await r.response.json()).usage.total_tokens, 604);
   }
+});
+
+test("an anonymous caller with a legacy tool keeps the normal pipeline", async () => {
+  process.env[ENV_CONTEXT_LIMIT] = "10000";
+  await updateCompressionSettings({
+    enabled: true,
+    defaultMode: "off",
+    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
+  });
+  upstreamPayload = null;
+
+  const result = await run(buildHistory(15), { authenticated: false, withRetrieveTool: true });
+
+  assert.equal(result.success, true, String((result as { error?: string }).error));
+  assert.doesNotMatch(upstreamText(), /\[CCR context rollover\]/);
+});
+
+test("explicit API-key plans override rollover before archive storage", async () => {
+  process.env[ENV_CONTEXT_LIMIT] = "30000";
+  await updateCompressionSettings({
+    enabled: true,
+    defaultMode: "off",
+    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 10 },
+  });
+  const { getCcrStoreStats } =
+    await import("../../open-sse/services/compression/engines/ccr/index.ts");
+  for (const keyEngines of [[], ["lite"]]) {
+    const messages = buildHistory(15);
+    assert.equal((await run(messages, { keyEngines })).success, true);
+    assert.doesNotMatch(upstreamText(), /CCR retrieve hash=/);
+    assert.equal(getCcrStoreStats("policy-test").entries, 0);
+  }
+});
+
+test("gateway tools appear only when a request actually rolls over", async () => {
+  process.env[ENV_CONTEXT_LIMIT] = "30000";
+  await updateCompressionSettings({
+    enabled: true,
+    defaultMode: "off",
+    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 10 },
+  });
+  for (const [n, settings] of [
+    [1, {}],
+    [15, { keyEngines: [] }],
+    [15, { compressionHeader: "off" }],
+  ] as const) {
+    assert.ok(
+      (await run(buildHistory(n), { authenticated: true, withRetrieveTool: false, ...settings }))
+        .success
+    );
+    assert.doesNotMatch(
+      JSON.stringify(upstreamPayload),
+      /grevcaching_retrieve|CCR context rollover|CCR retrieve hash=/
+    );
+  }
+});
+
+test("gateway passes unrelated tools through and bounds repeated lookups", async () => {
+  const { attachRetrieval, runRetrieval } =
+    await import("../../open-sse/handlers/chatCore/gatewayRetrieval.ts");
+  const hash = "a".repeat(24);
+  const request = {
+    messages: [{ role: "assistant", content: "[CCR retrieve hash=" + hash + " chars=20]" }],
+  };
+  const ctx = attachRetrieval({ messages: [] }, request, "bounded", 10000, () => 1)!;
+  const reply = (name: string) => ({
+    response: Response.json({
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            tool_calls: [
+              {
+                type: "function",
+                id: "id",
+                function: { name, arguments: JSON.stringify({ hash }) },
+              },
+            ],
+          },
+        },
+      ],
+    }),
+  });
+  const external = await runRetrieval(ctx.body, ctx.state, async () => reply("get_weather"));
+  assert.match(await external.response.text(), /get_weather/);
+  assert.equal(ctx.state.attempts, 0);
+  await assert.rejects(
+    runRetrieval(ctx.body, ctx.state, async () => reply("grevcaching_retrieve")),
+    /limit reached/
+  );
+  assert.equal(ctx.state.attempts, 3);
+});
+
+test("a private lookup cannot silently displace an external tool call", async () => {
+  const { attachRetrieval, runRetrieval } =
+    await import("../../open-sse/handlers/chatCore/gatewayRetrieval.ts");
+  const hash = "b".repeat(24);
+  const request = {
+    messages: [{ role: "assistant", content: "[CCR retrieve hash=" + hash + " chars=20]" }],
+  };
+  const ctx = attachRetrieval({ messages: [] }, request, "mixed", 10000, () => 1)!;
+  const calls = ["grevcaching_retrieve", "get_weather"].map((name) => ({
+    type: "function",
+    id: name,
+    function: { name, arguments: JSON.stringify({ hash }) },
+  }));
+  await assert.rejects(
+    runRetrieval(ctx.body, ctx.state, async () => ({
+      response: Response.json({ choices: [{ message: { role: "assistant", tool_calls: calls } }] }),
+    })),
+    /separate from external/
+  );
+  assert.equal(ctx.state.attempts, 0);
+});
+
+test("GrevCaching off stops all new observations and archives without deleting saved configuration or reports", async () => {
+  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
+  const { getCompressionSettings } = await import("../../src/lib/db/compression.ts");
+  const { compressionSettingsUpdateSchema } =
+    await import("../../src/shared/validation/compressionConfigSchemas.ts");
+  process.env[ENV_CONTEXT_LIMIT] = "30000";
+  const settings = {
+    ...DEFAULT_CONTEXT_ROLLOVER_CONFIG,
+    enabled: true,
+    triggerPercent: 12,
+    preserveRecentPercent: 3,
+  };
+  await updateCompressionSettings({
+    enabled: true,
+    defaultMode: "off",
+    grevCachingEnabled: true,
+    contextRollover: settings,
+  });
+  const opts = { conversationId: "master-switch" };
+  assert.ok((await run(buildHistory(1), opts)).success);
+  const before = readRolloverReport("24h");
+  assert.ok(before.length);
+  const patch = compressionSettingsUpdateSchema.parse({ grevCachingEnabled: false });
+  assert.deepEqual(patch, { grevCachingEnabled: false });
+  await updateCompressionSettings(patch as Parameters<typeof updateCompressionSettings>[0]);
+  try {
+    const config = await getCompressionSettings();
+    assert.equal(config.grevCachingEnabled, false);
+    assert.equal(config.enabled, true);
+    assert.deepEqual(config.contextRollover, settings);
+    for (const n of [1, 15]) {
+      assert.ok((await run(buildHistory(n), opts)).success);
+      assert.doesNotMatch(
+        JSON.stringify(upstreamPayload),
+        /grevcaching_retrieve|CCR context rollover|CCR retrieve hash=/
+      );
+    }
+    assert.deepEqual(readRolloverReport("24h"), before);
+  } finally {
+    await updateCompressionSettings({ grevCachingEnabled: true });
+  }
+  assert.ok((await run(buildHistory(1), opts)).success);
+  assert.equal(readRolloverReport("24h")[0].priorWindow, null);
+  assert.ok((await run(buildHistory(15), opts)).success);
+  assert.match(JSON.stringify(upstreamPayload), /grevcaching_retrieve/);
 });

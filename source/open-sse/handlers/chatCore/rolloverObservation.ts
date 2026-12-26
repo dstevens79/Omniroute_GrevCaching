@@ -125,6 +125,9 @@ type Previous = {
   overlap: boolean;
 };
 const histories = new Map<string, Previous>();
+export function resetWindowHistory() {
+  histories.clear();
+}
 export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: unknown) => number) {
   const key = scope ? createHash("sha256").update(JSON.stringify(scope)).digest("hex") : null;
   const last = key ? histories.get(key) : undefined;

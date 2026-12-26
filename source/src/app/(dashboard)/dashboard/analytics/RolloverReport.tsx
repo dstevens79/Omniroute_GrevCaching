@@ -5,6 +5,7 @@ import { contextBar, reuse, totals } from "./rolloverMetrics";
 import styles from "./rollover.module.css";
 
 type Settings = {
+  grevCachingEnabled?: boolean;
   enabled: boolean;
   contextRollover?: {
     enabled: boolean;
@@ -412,10 +413,7 @@ export function ReportBody({ samples }: { samples: Sample[] }) {
       ) : (
         <div className={styles.blank}>
           <h3>Waiting for a request</h3>
-          <p>
-            Send a chat through this gateway. KV tracking works with rollover and compression turned
-            off.
-          </p>
+          <p>Send a chat through this gateway. KV tracking requires GrevCaching to be on.</p>
         </div>
       )}
       <div className={styles.section}>
@@ -556,11 +554,13 @@ export default function RolloverReport({
           Context rollover{" "}
           <span className={styles.badge}>
             {config
-              ? config.enabled
-                ? cfg?.enabled
-                  ? "Enabled"
-                  : "Off"
-                : "Compression off"
+              ? config.grevCachingEnabled === false
+                ? "GrevCaching off"
+                : config.enabled
+                  ? cfg?.enabled
+                    ? "Enabled"
+                    : "Off"
+                  : "Compression off"
               : "Connecting"}
           </span>
         </h2>
@@ -577,6 +577,14 @@ export default function RolloverReport({
           <button onClick={() => setRefresh((n) => n + 1)}>Refresh</button>
         </div>
       </div>
+      {config?.grevCachingEnabled === false && (
+        <p role="status">
+          KV tracking and rollover are off. Previous reports and settings are retained.{" "}
+          <a className="underline" href="/dashboard/context/settings">
+            Enable GrevCaching in Compression Settings
+          </a>
+        </p>
+      )}
       {config && (
         <details open={manage || undefined} className={manage ? styles.manage : undefined}>
           <summary>

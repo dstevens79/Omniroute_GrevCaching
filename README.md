@@ -7,20 +7,31 @@ GrevCaching does two things for OmniRoute conversations.
 
 Local tests suggest **roughly 22× the usual conversation length** and **about 20 MB of cumulative text** with a 768K-token window. The live window stays at 768K tokens, and the in-memory archive holds up to 16 MiB per API key.
 
-## Install
+## Install or update
 
-Save the [single patch](https://raw.githubusercontent.com/dstevens79/Omniroute_GrevCaching/main/patches/grevcaching-v3.8.56.patch) as `grevcaching.patch` in a clean [OmniRoute v3.8.56 checkout](https://github.com/cheaper-inference/OmniRoute/commit/1644dcc888f310047d4938f003ea535579475485). Run these commands there.
+Run one command from your [OmniRoute 3.8.56 source folder](https://github.com/cheaper-inference/OmniRoute/commit/1644dcc888f310047d4938f003ea535579475485). Requires a source install with dependencies in place. Packaged npm and Docker builds are unsupported.
 
-```sh
-git apply --check grevcaching.patch
-git apply grevcaching.patch
-npm run dev
+**Windows PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/dstevens79/Omniroute_GrevCaching/main/install.ps1 | iex
 ```
+
+**Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dstevens79/Omniroute_GrevCaching/main/install.sh | bash
+```
+
+The installer checks compatibility and backs up affected files in `.grevcaching`. It rebuilds detected production builds and restarts matching Linux systemd or PM2 services. Otherwise, use your normal start or restart command. Rerun the install command to update.
+
+**Uninstall** with `node .grevcaching/manage.cjs uninstall`.
 
 ## Set up
 
-1. In **Compression Settings**, enable global compression, set **Default mode** to **Off** and disable other compressors. GrevCaching includes CCR tagging.
-2. Open **OmniProxy → GrevCaching**. Enable rollover, set **Trigger** to **90%**, **Keep recent** to **10%** and **Minimum messages** to **2**. Select **Apply settings**.
+1. In **Compression Settings**, turn on **GrevCaching**. Switching it off stops KV tracking and rollover while keeping reports and settings.
+2. For rollover, enable global compression, set **Default mode** to **Off** and disable other compressors. CCR tagging and retrieval are built in.
+3. In **OmniProxy → GrevCaching**, enable rollover. Start with **Trigger 90%**, **Keep recent 10%** and **Minimum messages 2**. Select **Apply settings**.
 
 ## Quick local test
 
