@@ -1,0 +1,247 @@
+.panel {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  padding: clamp(14px, 2.5vw, 26px);
+  border: 1px solid var(--color-border, #8894a438);
+  border-radius: 16px;
+  background: var(--color-bg-card, transparent);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-main, inherit);
+  container-type: inline-size;
+}
+.top,
+.controls,
+.panel form,
+.panel label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.top {
+  justify-content: space-between;
+}
+.panel h2,
+.panel h3,
+.panel h4 {
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
+}
+.panel h2 {
+  font-size: 20px;
+}
+.panel h3 {
+  font-size: 18px;
+}
+.panel h4 {
+  font-size: 15px;
+}
+.panel span,
+.panel small,
+.note,
+.panel summary,
+.panel label,
+.panel p {
+  font-size: 13px;
+  color: var(--color-text-muted, inherit);
+  line-height: 1.55;
+}
+.panel strong {
+  font-weight: 620;
+  font-size: clamp(20px, 3cqw, 28px);
+  display: block;
+  letter-spacing: -0.035em;
+  line-height: 1.4;
+}
+.right {
+  text-align: right;
+}
+.right strong span {
+  font-size: 18px;
+  font-weight: 450;
+}
+.panel .badge {
+  font-size: 12px;
+  letter-spacing: 0;
+  font-weight: 550;
+  vertical-align: middle;
+  margin-left: 6px;
+  background: #14b8a61a;
+  padding: 4px 9px;
+  border-radius: 16px;
+  color: inherit;
+}
+.panel summary,
+.panel button {
+  cursor: pointer;
+}
+.panel form {
+  margin-top: 14px;
+  align-items: end;
+  gap: 16px;
+}
+.panel form label:has(input[type="number"]) {
+  display: grid;
+  gap: 4px;
+}
+.panel button,
+.panel select,
+.panel input[type="number"] {
+  color: inherit;
+  background: transparent;
+  border: 1px solid #8894a464;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  max-width: 100%;
+}
+.panel select {
+  width: fit-content;
+  color-scheme: light dark;
+}
+.panel option {
+  background: Canvas;
+  color: CanvasText;
+}
+.panel input[type="number"] {
+  width: 104px;
+}
+.panel button:hover,
+.panel summary:hover,
+.panel tbody tr:hover {
+  background: #8598ae14;
+}
+.panel input[type="checkbox"] {
+  accent-color: #0d9488;
+}
+.track,
+.free {
+  background: #94a3b83d;
+}
+.track {
+  display: flex;
+  height: 30px;
+  border-radius: 8px;
+  position: relative;
+  margin: 20px 0 18px;
+  box-shadow: inset 0 0 0 1px #8192ab20;
+}
+.track div:first-child {
+  border-radius: 8px 0 0 8px;
+}
+.track div {
+  transition: width 0.35s ease;
+}
+.used {
+  background: #487ae5;
+}
+.saved {
+  background: repeating-linear-gradient(115deg, #0d9488 0 5px, #26b7a5 5px 8px);
+}
+.track i {
+  position: absolute;
+  top: -4px;
+  height: 38px;
+  width: 2px;
+  background: currentColor;
+  border-radius: 2px;
+}
+.grid,
+.results {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+.grid > div,
+.results > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.panel small {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 550;
+}
+.grid b {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.grid + .note {
+  margin-top: 14px;
+}
+.results {
+  padding: 18px 0;
+  border-top: 1px solid #8894a438;
+  border-bottom: 1px solid #8894a438;
+}
+.blank {
+  padding: 22px 18px;
+  background: #8598ae0c;
+  border: 1px dashed #8894a464;
+  border-radius: 12px;
+}
+.scroll {
+  overflow: auto;
+}
+.scroll table {
+  border-collapse: collapse;
+  font-size: 13px;
+  white-space: nowrap;
+  width: 100%;
+}
+.scroll td,
+.scroll th {
+  padding: 10px 12px;
+  text-align: right;
+  border-bottom: 1px solid #8894a438;
+}
+.scroll th {
+  font-size: 12px;
+  font-weight: 600;
+  background: #8598ae0d;
+}
+.scroll :is(th, td):is(:nth-child(1), :nth-child(2), :last-child) {
+  text-align: left;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container (max-width:610px) {
+  .right {
+    text-align: left;
+  }
+  .grid,
+  .results {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .grid > div,
+  .results > div {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+  }
+  .grid span,
+  .results span {
+    grid-column: 1/-1;
+  }
+  .panel strong {
+    font-size: 19px;
+  }
+  .panel h2 {
+    font-size: 18px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .track div {
+    transition: none;
+  }
+}

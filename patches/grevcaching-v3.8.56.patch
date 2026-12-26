@@ -1,0 +1,3724 @@
+diff --git a/changelog.d/features/15519-context-rollover.md b/changelog.d/features/15519-context-rollover.md
+new file mode 100644
+index 00000000..56bc394f
+--- /dev/null
++++ b/changelog.d/features/15519-context-rollover.md
+@@ -0,0 +1 @@
++- **feat(compression):** opt-in context rollover (`compression.contextRollover`, default off): past a share of the model input budget the new registry engine `append-preserving-ccr` archives old history into ordered, retrievable CCR markers while the recent tail stays direct, so the replayed prefix stays byte-stable for provider prompt caching; excluded models keep the normal pipeline, and a request still over the window after the rollover goes through the last-resort compaction pass ([#15519](https://github.com/diegosouzapw/OmniRoute/pull/15519) — thanks @dstevens79)
+diff --git a/open-sse/handlers/chatCore.ts b/open-sse/handlers/chatCore.ts
+index 30c43a3c..60a45b37 100644
+--- a/open-sse/handlers/chatCore.ts
++++ b/open-sse/handlers/chatCore.ts
+@@ -302,6 +302,10 @@ import {
+ import { runPluginRequestGate } from "./chatCore/pluginRequestGate.ts";
+ import { recordContextEditingTelemetryHook } from "./chatCore/contextEditingTelemetry.ts";
+ import { recordCompressionCacheStats } from "./chatCore/compressionCacheStats.ts";
++import {
++  applyContextRollover,
++  resolveContextRolloverActivation,
++} from "./chatCore/contextRollover.ts";
+ import { writeCavemanOutputAnalytics } from "./chatCore/cavemanOutputAnalytics.ts";
+ import { scheduleQuotaShareConsumption } from "./chatCore/quotaShareConsumption.ts";
+ import { runQuotaSharePreHook } from "./chatCore/quotaSharePreHook.ts";
+@@ -1690,6 +1694,14 @@ async function handleChatCoreInner({
+   // reactive and last-resort compaction passes. Otherwise an operator selecting
+   // "off" still has large histories rewritten by trim_tools/purify_history.
+   let reactiveContextCompactionEnabled = false;
++  // Context rollover owns proactive context handling for eligible requests. Keep the
++  // concrete last-resort budget guard enabled for requests that still exceed the window.
++  let contextRolloverActive = false;
++  let traceRollover=false;
++  let archiveSavings=0;
++  let rolloverReason="inactive";
++  let triggerTokens=0;
++  let finishRollover: ((response:unknown, usage:unknown, ttft:unknown, failed?:boolean, internal?:boolean)=>void)|undefined;
+   // Keep the LiveZone prefix intact during the proactive pass.
+   // Last-resort compaction at the concrete context ceiling remains enabled.
+   // Cacheable upstream targets (shouldPreserveCachedHistory) set it too, independently of the
+@@ -1737,6 +1749,72 @@ async function handleChatCoreInner({
+     let estimatedTokens = await estimateTokensOffload(countedMessages, () =>
+       estimateTokens(countedMessages)
+     );
++    // Resolve the actual target window before deciding whether rollover is due.
++    if (isCombo && comboName && !isVirtualAutoCombo) {
++      log?.info?.("CONTEXT", `Attempting to resolve combo limits for comboName=${comboName}`);
++      try {
++        const { getComboByName } = await import("@/lib/db/combos");
++        const { resolveComboTargets } = await import("../services/combo.ts");
++        let comboConfig = await getComboByName(comboName);
++        if (!comboConfig && comboName.startsWith("combo/")) {
++          comboConfig = await getComboByName(comboName.substring(6));
++        }
++        let comboTargetLimits: number[] = [];
++        if (comboConfig) {
++          const allCombosData = await getCombosCached();
++          const targets = resolveComboTargets(
++            comboConfig as unknown as { name: string; models: unknown[] },
++            allCombosData as unknown as { name: string; models: unknown[] }[]
++          );
++          // Fall back to ResolvedComboTarget.provider when modelStr lacks a
++          // provider/ prefix — parseModel alone returns provider:null (#8716).
++          comboTargetLimits = targets
++            .map((t: { modelStr?: string; provider?: string }) =>
++              getComboTargetTokenLimit({ modelStr: t.modelStr, provider: t.provider })
++            )
++            .filter(
++              (limit): limit is number =>
++                typeof limit === "number" && Number.isFinite(limit) && limit > 0
++            );
++        }
++        // chatCore executes per concrete target (handleSingleModel resolves
++        // provider/effectiveModel before delegating). Compress against THIS
++        // target's window; min(...allTargets) is only a defensive fallback —
++        // the old unconditional min compressed a 1M-target request at the
++        // smallest sibling's window ("agent keeps forgetting things").
++        // An explicit `context_length` on the combo record (Agent Features →
++        // Context length) is an operator declaration and outranks the inferred
++        // per-target window — see resolveComboContextLimit().
++        const rawComboContextLength = (comboConfig as { context_length?: unknown } | null)
++          ?.context_length;
++        const comboContextLength =
++          typeof rawComboContextLength === "number" &&
++          Number.isFinite(rawComboContextLength) &&
++          rawComboContextLength > 0
++            ? rawComboContextLength
++            : null;
++        const resolved = resolveComboContextLimit({
++          provider,
++          model: effectiveModel,
++          comboTargetLimits,
++          comboContextLength,
++          // The model's own window: the DotHoosh catalog (as ownTokenLimit above), else its
++          // catalog or model_context_overrides entry. Provider defaults never cap the combo value.
++          targetContextWindow:
++            dotHooshContextWindow ?? getModelContextLimit({ provider, model: effectiveModel }),
++        });
++        contextLimit = resolved.limit;
++        // "fallback" is the generic default when the target and siblings lack a sourced window.
++        contextLimitEnforced = !resolved.placeholder && resolved.source !== "fallback";
++        log?.info?.(
++          "CONTEXT",
++          `Combo context limit: ${resolved.limit} (source=${resolved.source})`
++        );
++      } catch (err) {
++        log?.warn?.("CONTEXT", "Failed to resolve combo limits for compression: " + err);
++      }
++    }
++
+     const compressionSettingsResult = await resolveCompressionSettings(log);
+     const compressionSettings: CompressionConfig | null = compressionSettingsResult.settings;
+     // #8034 — operator-named model/endpoint exclusions bypass the whole pipeline, exactly
+@@ -1940,7 +2018,29 @@ async function handleChatCoreInner({
+       if (compressionHeader) {
+         log?.debug?.("COMPRESSION", `x-omniroute-compression header: ${compressionHeader}`);
+       }
+-      const keyCompressionPlan = resolveKeyCompressionPlan(
++      contextRolloverActive = resolveContextRolloverActivation({
++        settings: compressionSettings,
++        provider,
++        model: effectiveModel,
++        compressionExcluded,
++        apiKeyCompressionEnabled,
++        compressionHeader,
++        body: body as Record<string, unknown> | null,
++      });
++      traceRollover=Boolean(!noLogEnabled && compressionSettings?.enabled && compressionSettings.contextRollover?.enabled);
++      if(traceRollover){
++        const {callerSupportsCcrRetrieve}=await import("../services/compression/engines/ccr/protocolInstruction.ts");
++        rolloverReason=(!apiKeyCompressionEnabled || compressionHeader?.trim().toLowerCase()==="off")?"opt-out":
++          compressionExcluded?"excluded":!callerSupportsCcrRetrieve(body as Record<string,unknown>)?"no-tool":!contextRolloverActive?"excluded":"no-change";
++      }
++      if (contextRolloverActive) {
++        // No other engine may rewrite the replayed prefix the rollover keeps cache-stable.
++        promptCompressionEnabled = false;
++        contextEditingEnabled = false;
++        config = { ...config, enabled: false };
++        log?.debug?.("CONTEXT", "Context rollover owns context handling for this target");
++      }
++      const keyCompressionPlan = contextRolloverActive ? null : resolveKeyCompressionPlan(
+         config,
+         apiKeyInfo?.compressionEngines,
+         compressionHeader
+@@ -2075,6 +2175,50 @@ async function handleChatCoreInner({
+         modelSupportsMaxTokens: supportsMaxTokens({ provider, model }),
+         provider,
+       });
++      if (contextRolloverActive && compressionSettings?.contextRollover) {
++        const rolloverStarted=performance.now();
++        const rollover = await applyContextRollover({
++          body: compressionInputBody,
++          config: compressionSettings.contextRollover,
++          provider,
++          model: effectiveModel,
++          principalId: apiKeyInfo?.id ? String(apiKeyInfo.id) : undefined,
++          modelContextLimit: contextLimitEnforced ? contextLimit : null,
++          requestMaxTokens,
++          log,
++        });
++        if(traceRollover){
++          triggerTokens=contextLimitEnforced?Math.ceil(Math.max(1,contextLimit-Math.max(0,requestMaxTokens??0))*compressionSettings.contextRollover.triggerPercent/100):0;
++          const a=rollover.archiveStats;
++          archiveSavings=a?a.originalTokens-a.compressedTokens:0;
++          rolloverReason=a?"archived":!triggerTokens?"no-limit":rollover.currentPromptStats?"prompt-only":"no-change";
++        }
++        if (rollover.changed) {
++          body = rollover.body as typeof body;
++          estimatedTokens = estimateTokens(body?.messages ?? body?.input ?? []);
++          const { createCompressionStats } = await import("../services/compression/stats.ts");
++          const stats = createCompressionStats(compressionInputBody, rollover.body, "stacked",
++            [...(rollover.archiveStats?.techniquesUsed ?? []), ...(rollover.currentPromptStats?.techniquesUsed ?? [])],
++            undefined, Math.round(performance.now()-rolloverStarted));
++          stats.engine = rollover.archiveStats ? "append-preserving-ccr" : "current-prompt";
++          const saved = Math.max(0, stats.originalTokens - stats.compressedTokens);
++          tokensCompressed = (tokensCompressed ?? 0) + saved;
++          compressionAnalyticsWritePromise = writeCompressionAnalytics({
++            stats,
++            provider,
++            effectiveModel,
++            effectiveServiceTier,
++            comboName,
++            mode: "context-rollover",
++            compressionComboId: null,
++            skillRequestId,
++            cavemanOutputModeApplied: false,
++            cavemanOutputModeIntensity: null,
++            log,
++          });
++          await compressionAnalyticsWritePromise;
++        }
++      }
+       let adaptiveTelemetry:
+         import("../services/compression/adaptiveCompression/types.ts").AdaptiveTelemetry | null =
+         null;
+@@ -2103,7 +2247,9 @@ async function handleChatCoreInner({
+           `adaptive budget-exceeded: target=${adaptiveTelemetry.target} headroomAfter=${adaptiveTelemetry.headroomAfter} stages=${adaptiveTelemetry.stagesApplied.join(",")} (best-effort plan sent, content preserved)`
+         );
+       }
+-      compressionResponseMeta = formatCompressionMeta(compressionPlan);
++      compressionResponseMeta = contextRolloverActive
++        ? "; context-rollover"
++        : formatCompressionMeta(compressionPlan);
+       // Stacked execution reads config.stackedPipeline. A configured profile that keeps
+       // its base pipeline must still honor the request's lossy compression policy.
+       if (mode === "stacked" && compressionPlan.stackedPipeline.length > 0) {
+@@ -2132,7 +2278,7 @@ async function handleChatCoreInner({
+         };
+       }
+       let compressionAnalyticsRecorded = false;
+-      if (mode !== "off") {
++      if (!contextRolloverActive && mode !== "off") {
+         // #3890: in a caching context, never compress the system prompt (cacheable prefix)
+         // even if the operator disabled preserveSystemPrompt — honors the cache-aware flag
+         // that compression planning can only partially apply via the mode string.
+@@ -2373,71 +2519,6 @@ async function handleChatCoreInner({
+           : "Prompt Compression engines disabled; reactive context compaction is ALSO disabled — large histories will NOT be trimmed before reaching the upstream provider"
+       );
+     }
+-    if (isCombo && comboName && !isVirtualAutoCombo) {
+-      log?.info?.("CONTEXT", `Attempting to resolve combo limits for comboName=${comboName}`);
+-      try {
+-        const { getComboByName } = await import("@/lib/db/combos");
+-        const { resolveComboTargets } = await import("../services/combo.ts");
+-        let comboConfig = await getComboByName(comboName);
+-        if (!comboConfig && comboName.startsWith("combo/")) {
+-          comboConfig = await getComboByName(comboName.substring(6));
+-        }
+-        let comboTargetLimits: number[] = [];
+-        if (comboConfig) {
+-          const allCombosData = await getCombosCached();
+-          const targets = resolveComboTargets(
+-            comboConfig as unknown as { name: string; models: unknown[] },
+-            allCombosData as unknown as { name: string; models: unknown[] }[]
+-          );
+-          // Fall back to ResolvedComboTarget.provider when modelStr lacks a
+-          // provider/ prefix — parseModel alone returns provider:null (#8716).
+-          comboTargetLimits = targets
+-            .map((t: { modelStr?: string; provider?: string }) =>
+-              getComboTargetTokenLimit({ modelStr: t.modelStr, provider: t.provider })
+-            )
+-            .filter(
+-              (limit): limit is number =>
+-                typeof limit === "number" && Number.isFinite(limit) && limit > 0
+-            );
+-        }
+-        // chatCore executes per concrete target (handleSingleModel resolves
+-        // provider/effectiveModel before delegating). Compress against THIS
+-        // target's window; min(...allTargets) is only a defensive fallback —
+-        // the old unconditional min compressed a 1M-target request at the
+-        // smallest sibling's window ("agent keeps forgetting things").
+-        // An explicit `context_length` on the combo record (Agent Features →
+-        // Context length) is an operator declaration and outranks the inferred
+-        // per-target window — see resolveComboContextLimit().
+-        const rawComboContextLength = (comboConfig as { context_length?: unknown } | null)
+-          ?.context_length;
+-        const comboContextLength =
+-          typeof rawComboContextLength === "number" &&
+-          Number.isFinite(rawComboContextLength) &&
+-          rawComboContextLength > 0
+-            ? rawComboContextLength
+-            : null;
+-        const resolved = resolveComboContextLimit({
+-          provider,
+-          model: effectiveModel,
+-          comboTargetLimits,
+-          comboContextLength,
+-          // The model's own window: the DotHoosh catalog (as ownTokenLimit above), else its
+-          // catalog or model_context_overrides entry. Provider defaults never cap the combo value.
+-          targetContextWindow:
+-            dotHooshContextWindow ?? getModelContextLimit({ provider, model: effectiveModel }),
+-        });
+-        contextLimit = resolved.limit;
+-        // "fallback" is the generic default when the target and siblings lack a sourced window.
+-        contextLimitEnforced = !resolved.placeholder && resolved.source !== "fallback";
+-        log?.info?.(
+-          "CONTEXT",
+-          `Combo context limit: ${resolved.limit} (source=${resolved.source})`
+-        );
+-      } catch (err) {
+-        log?.warn?.("CONTEXT", "Failed to resolve combo limits for compression: " + err);
+-      }
+-    }
+-
+     const effectiveCompactionCeiling = getEffectiveCompactionCeiling(contextLimit);
+     const COMPRESSION_THRESHOLD = (
+       await import("@/lib/db/compression")
+@@ -2468,7 +2549,8 @@ async function handleChatCoreInner({
+       reactiveContextCompactionEnabled &&
+       !skipNativeCodexReactiveCompaction &&
+       !protectLiveZonePrefix &&
+-      estimatedTokens > threshold
++      estimatedTokens > threshold &&
++      !contextRolloverActive
+     ) {
+       log?.info?.(
+         "CONTEXT",
+@@ -2761,6 +2843,22 @@ async function handleChatCoreInner({
+     );
+   }
+   body = outputBudget.body;
++  if(traceRollover){
++    try {
++      const {beginSample,finishSample}=await import("@/lib/db/rolloverReport");
++      const {priorFetch,markerCount,observation}=await import("./chatCore/rolloverObservation.ts");
++      const followup=priorFetch((clientRawRequest?.body??body) as Record<string,unknown>);
++      const blocks=contextRolloverActive?markerCount(body as Record<string,unknown>):0;
++      beginSample(skillRequestId,{provider:provider??"",model:effectiveModel??"",
++        input:finalEstimatedInputTokens,limit:contextLimitEnforced?finalContextLimit:null,
++        blocks,trigger:triggerTokens,reclaimed:archiveSavings,reason:rolloverReason,
++        compacted:lastResortPasses>0,followup});
++      finishRollover=(response,usage,ttft,failed,internal)=>{
++        try{finishSample(skillRequestId,observation(response,usage,ttft,failed,followup,internal));}
++        catch{log?.warn?.("CONTEXT","Could not record rollover outcome");}
++      };
++    }catch{log?.warn?.("CONTEXT","Could not record rollover snapshot");}
++  }
+   const trustedEffortContext = Object.freeze({
+     originModel,
+     resolvedThinkingEffort,
+@@ -4205,6 +4303,7 @@ async function handleChatCoreInner({
+   // Non-streaming response
+   if (!stream) {
+     const nonStreamingOutcome = await runNonStreamingResponse({
++    finishRollover,
+       finalizePendingRow,
+       agentContext,
+       reportSignatureFailure,
+@@ -4354,6 +4453,7 @@ async function handleChatCoreInner({
+   }
+ 
+   const streamingTailOutcome = await runStreamingTail({
++    finishRollover,
+     automaticOpenAIResponses,
+     getReplayWindowMs: getIdempotencyWindowMs,
+     finalizePendingRow,
+diff --git a/open-sse/handlers/chatCore/contextRollover.ts b/open-sse/handlers/chatCore/contextRollover.ts
+new file mode 100644
+index 00000000..c75301e2
+--- /dev/null
++++ b/open-sse/handlers/chatCore/contextRollover.ts
+@@ -0,0 +1,142 @@
++/**
++ * chatCore context rollover (opt-in, default off).
++ *
++ * When `compression.contextRollover.enabled` is on, the `append-preserving-ccr` engine owns
++ * context handling for every target except the excluded models: once the request reaches its
++ * trigger share of the model input budget, old history is archived into ordered CCR markers
++ * (retrievable with `omniroute_ccr_retrieve`) while the recent tail stays direct. Because the
++ * archive is deterministic, the replayed prefix stays byte-stable between turns, which keeps the
++ * provider's KV/prompt cache warm. The optional `currentPromptPipeline` runs regular engines
++ * on the newest user prompt only, never on the replayed prefix.
++ *
++ * Everything else that would rewrite the prefix (prompt-compression engines, output styles,
++ * provider context editing and the proactive 70% compaction pass) is skipped for the request.
++ * The last-resort compaction pass is NOT skipped: a request that still exceeds the input budget
++ * after the rollover (e.g. a retained tail larger than the window) is compacted like any other
++ * request instead of being rejected or forwarded oversized.
++ *
++ * Like the CCR engine, the rollover only takes over when the caller advertises the
++ * `omniroute_ccr_retrieve` tool: archived turns are only recoverable through that tool, so a
++ * caller without it keeps the normal compression pipeline.
++ *
++ * The engine is resolved through the compression engine registry, like every other engine.
++ */
++
++import { registerBuiltinCompressionEngines } from "../../services/compression/engines/index.ts";
++import { getCompressionEngine } from "../../services/compression/engines/registry.ts";
++import { adaptBodyForCompression } from "../../services/compression/bodyAdapter.ts";
++import { callerSupportsCcrRetrieve } from "../../services/compression/engines/ccr/protocolInstruction.ts";
++import { applyCurrentPromptPipeline } from "../../services/compression/contextRollover/currentPrompt.ts";
++import { isContextRolloverTarget } from "../../services/compression/contextRollover/scope.ts";
++import type {
++  CompressionConfig,
++  CompressionStats,
++  ContextRolloverConfig,
++} from "../../services/compression/types.ts";
++
++export const CONTEXT_ROLLOVER_ENGINE_ID = "append-preserving-ccr";
++
++type LoggerLike =
++  | {
++      debug?: (...args: unknown[]) => void;
++      info?: (...args: unknown[]) => void;
++      warn?: (...args: unknown[]) => void;
++    }
++  | null
++  | undefined;
++
++/** True when context rollover owns context handling for this request. */
++export function resolveContextRolloverActivation(input: {
++  settings: CompressionConfig | null | undefined;
++  provider: string | null | undefined;
++  model: string | null | undefined;
++  compressionExcluded: boolean;
++  apiKeyCompressionEnabled: boolean;
++  compressionHeader: string | null | undefined;
++  body: Record<string, unknown> | null | undefined;
++}): boolean {
++  if (!input.settings?.enabled || input.compressionExcluded || !input.apiKeyCompressionEnabled)
++    return false;
++  if (input.compressionHeader?.trim().toLowerCase() === "off") return false;
++  if (!input.body || !callerSupportsCcrRetrieve(input.body)) return false;
++  return isContextRolloverTarget(input.settings?.contextRollover, {
++    provider: input.provider,
++    model: input.model,
++  });
++}
++
++export interface ContextRolloverResult {
++  body: Record<string, unknown>;
++  changed: boolean;
++  /** Stats of the history archive, when the trigger was reached. */
++  archiveStats: CompressionStats | null;
++  /** Stats of the current-prompt pipeline, when one is configured. */
++  currentPromptStats: CompressionStats | null;
++}
++
++/** Archive old history (past the trigger) and run the current-prompt pipeline. */
++export async function applyContextRollover(input: {
++  body: Record<string, unknown>;
++  config: ContextRolloverConfig;
++  provider: string | null | undefined;
++  model: string | null | undefined;
++  principalId: string | undefined;
++  modelContextLimit: number | null;
++  requestMaxTokens: number | null;
++  log?: LoggerLike;
++}): Promise<ContextRolloverResult> {
++  registerBuiltinCompressionEngines();
++  const engine = getCompressionEngine(CONTEXT_ROLLOVER_ENGINE_ID);
++  let body = input.body;
++  let changed = false;
++  let archiveStats: CompressionStats | null = null;
++  if (!engine) {
++    input.log?.warn?.("CONTEXT", `Context rollover engine ${CONTEXT_ROLLOVER_ENGINE_ID} missing`);
++  } else {
++    const c = input.config;
++    const adapter = adaptBodyForCompression(body);
++    const archived = engine.apply(adapter.body, {
++      principalId: input.principalId,
++      modelContextLimit: input.modelContextLimit,
++      requestMaxTokens: input.requestMaxTokens,
++      stepConfig: {
++        triggerPercent: c.triggerPercent,
++        preserveRecentPercent: c.preserveRecentPercent,
++        minArchiveChars: c.minArchiveChars,
++        minRetainedMessages: c.minRetainedMessages,
++        maxArchiveSectionChars: c.maxArchiveSectionChars,
++      },
++    });
++    if (archived.compressed && archived.stats) {
++      body = adapter.restore(archived.body) as Record<string, unknown>;
++      changed = true;
++      archiveStats = archived.stats;
++      input.log?.info?.(
++        "CONTEXT",
++        `Context rollover archived history for ${input.provider}/${input.model}: ` +
++          `${archived.stats.originalTokens} -> ${archived.stats.compressedTokens} tokens`
++      );
++    }
++  }
++
++  let currentPromptStats: CompressionStats | null = null;
++  const pipeline = input.config.currentPromptPipeline ?? [];
++  if (pipeline.length > 0) {
++    const adapter = adaptBodyForCompression(body);
++    const current = await applyCurrentPromptPipeline(adapter.body, pipeline, {
++      model: input.model ?? undefined,
++      principalId: input.principalId,
++      provider: input.provider ?? undefined,
++    });
++    if (current.compressed) {
++      body = adapter.restore(current.body) as Record<string, unknown>;
++      changed = true;
++      currentPromptStats = current.stats;
++      input.log?.debug?.(
++        "CONTEXT",
++        `Context rollover applied [${pipeline.join(",")}] to the current prompt only`
++      );
++    }
++  }
++  return { body, changed, archiveStats, currentPromptStats };
++}
+diff --git a/open-sse/handlers/chatCore/memorySkillsInjection.ts b/open-sse/handlers/chatCore/memorySkillsInjection.ts
+index b32034b1..37807959 100644
+--- a/open-sse/handlers/chatCore/memorySkillsInjection.ts
++++ b/open-sse/handlers/chatCore/memorySkillsInjection.ts
+@@ -123,8 +123,13 @@ function memoryPlacement(
+   });
+   const automatic =
+     context.usesAutomaticPrefixCaching && allowsAutomaticPrefixCaching(connectionCacheOverride);
++  const llamaPrefix =
++    provider === "llama-cpp" &&
++    targetFormat === FORMATS.OPENAI &&
++    body.cache_prompt !== false &&
++    allowsAutomaticPrefixCaching(connectionCacheOverride);
+   return {
+-    cacheSafe: context.hasCacheControl || automatic,
++    cacheSafe: context.hasCacheControl || automatic || llamaPrefix,
+     appendToSystem: automatic && (implicitGemini || context.provider === "deepseek" || compatible),
+   };
+ }
+diff --git a/open-sse/handlers/chatCore/nonStreamingResponse.ts b/open-sse/handlers/chatCore/nonStreamingResponse.ts
+index 1b75cc4b..7ce0bdd3 100644
+--- a/open-sse/handlers/chatCore/nonStreamingResponse.ts
++++ b/open-sse/handlers/chatCore/nonStreamingResponse.ts
+@@ -1214,6 +1214,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
+       recordSuccessUsage();
+     }
+ 
++    deps.finishRollover?.(responseBody, usage, null, false, toolLoopRan);
+     // Durable Memory only learns from a reply the client receives: a guardrail-blocked (400) or
+     // malformed (502) reply returned above never reaches this point.
+     // #12150 P1b surface 3 (fix round 1): a video-bridge-observed request's
+diff --git a/open-sse/handlers/chatCore/rolloverObservation.ts b/open-sse/handlers/chatCore/rolloverObservation.ts
+new file mode 100644
+index 00000000..10dd764b
+--- /dev/null
++++ b/open-sse/handlers/chatCore/rolloverObservation.ts
+@@ -0,0 +1,106 @@
++import { resolveCcrRetrieveToolName } from "../../services/compression/engines/ccr/protocolInstruction.ts";
++import type { Decision, Result } from "@/lib/db/rolloverReport";
++
++type Obj = Record<string, unknown>;
++const record = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
++const list = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(record) : []);
++const number = (v: unknown) =>
++  typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
++function parts(m: Obj) {
++  return [
++    ...list(m.tool_calls),
++    ...list(m.content).filter((c) => c.type === "tool_use"),
++    ...(m.function_call ? [m.function_call] : []),
++  ];
++}
++function fetchTool(calls: unknown[]) {
++  return !!resolveCcrRetrieveToolName({ tools: calls });
++}
++export function priorFetch(body: Obj) {
++  const history = list(body.messages ?? body.input);
++  for (let i = history.length - 1; i >= 0; i--) {
++    const m = history[i];
++    if (m.role === "user" && !list(m.content).some((c) => c.type === "tool_result")) break;
++    if (fetchTool(parts(m)) || (m.type === "function_call" && fetchTool([m]))) return true;
++  }
++  return false;
++}
++export function markerCount(body: Obj) {
++  let n = 0;
++  for (const m of list(body.messages ?? body.input)) {
++    const c = m.content;
++    if (m.role !== "assistant") continue;
++    if (
++      typeof c === "string"
++        ? c.startsWith("[CCR retrieve hash=")
++        : list(c).some(
++            (p) => typeof p.text === "string" && p.text.startsWith("[CCR retrieve hash=")
++          )
++    )
++      n++;
++  }
++  return n;
++}
++function text(v: unknown): boolean {
++  return typeof v === "string"
++    ? !!v.trim()
++    : list(v).some(
++        (x) =>
++          (x.type === "text" || x.type === "output_text") &&
++          typeof x.text === "string" &&
++          !!x.text.trim()
++      );
++}
++function classify(value: unknown): Decision {
++  const r = record(value),
++    choices = list(r.choices),
++    first = choices[0],
++    msg = record(first?.message);
++  const outputs = list(r.output);
++  const calls = [
++    ...choices.flatMap((c) => parts(record(c.message))),
++    ...parts(r),
++    ...outputs.filter((o) => o.type === "function_call" || o.type === "mcp_call"),
++  ];
++  if (fetchTool(calls)) return "fetch";
++  if (calls.length || first?.finish_reason === "tool_calls" || r.stop_reason === "tool_use")
++    return "other";
++  if (choices.length === 1 && first.finish_reason === "stop" && text(msg.content) && !msg.refusal)
++    return "direct";
++  if (r.stop_reason === "end_turn" && text(r.content)) return "direct";
++  if (
++    r.status === "completed" &&
++    outputs.every((o) => o.type === "message" || o.type === "reasoning") &&
++    outputs.some((o) => o.type === "message" && text(o.content))
++  )
++    return "direct";
++  return "unknown";
++}
++export function observation(
++  body: unknown,
++  usage: unknown,
++  ttft: unknown,
++  failed = false,
++  followup = false,
++  internal = false
++): Result {
++  const u = record(usage),
++    outcome = classify(body);
++  return {
++    outcome: failed
++      ? "failed"
++      : followup
++        ? "followup"
++        : internal && outcome !== "fetch"
++          ? "unknown"
++          : outcome,
++    prompt: number(u.prompt_tokens ?? u.input_tokens),
++    cache: number(
++      u.cache_read_input_tokens ??
++        u.cached_tokens ??
++        record(u.prompt_tokens_details).cached_tokens ??
++        record(u.input_tokens_details).cached_tokens
++    ),
++    ttft: number(ttft),
++  };
++}
+diff --git a/open-sse/handlers/chatCore/streamingTail.ts b/open-sse/handlers/chatCore/streamingTail.ts
+index 951fe6d9..cccc201c 100644
+--- a/open-sse/handlers/chatCore/streamingTail.ts
++++ b/open-sse/handlers/chatCore/streamingTail.ts
+@@ -602,6 +602,8 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+       });
+     }
+ 
++    deps.finishRollover?.(streamResponseBody ?? clientPayload?.summary, streamUsage, ttft,
++      normalizedStreamStatus !== 200 || Boolean(streamError || _streamInterrupted));
+     // Track cache token metrics for streaming responses
+     if (streamUsage && typeof streamUsage === "object") {
+       attachCompressionUsageReceiptAfterAnalytics(streamUsage as Record<string, unknown>, "stream");
+diff --git a/open-sse/services/compression/adaptiveCompression/ladder.ts b/open-sse/services/compression/adaptiveCompression/ladder.ts
+index 49e86dec..efd0c585 100644
+--- a/open-sse/services/compression/adaptiveCompression/ladder.ts
++++ b/open-sse/services/compression/adaptiveCompression/ladder.ts
+@@ -26,7 +26,7 @@ export const DEFAULT_LADDER: LadderStage[] = [
+  * of DEFAULT_LADDER: `ccr` and `llmlingua` are intentionally excluded from the AUTOMATIC
+  * ladder (see DEFAULT_LADDER doc comment) yet must still rank correctly when an operator
+  * adds them via `ladderOverride` — same for `ionizer`, `relevance`, `llm`, `read-lifecycle`,
+- * and `codex-responses`. Placement follows each engine's documented `stackPriority` in
++ * `codex-responses` and `append-preserving-ccr`. Placement follows each engine's documented `stackPriority` in
+  * `engineCatalog.ts` / its own module header, interpolated onto the existing 7-tier scale
+  * (the `lite` exception — ranked after `headroom` despite a lower stackPriority — is a
+  * pre-existing, deliberate design call and is left untouched).
+@@ -35,6 +35,7 @@ const AGGRESSIVENESS: Record<string, number> = {
+   off: 0,
+   "session-dedup": 10, // stackPriority 3 — lossless cross-turn dedup
+   ccr: 15, // stackPriority 4 — reversible retrieval marker, only if it shrinks
++  "append-preserving-ccr": 16, // stackPriority 4 — reversible ordered CCR archive of old turns
+   rtk: 20, // stackPriority 10 — command-output filtering
+   "codex-responses": 22, // stackPriority 12 (#8010) — conservative Responses tool-output compression
+   ionizer: 25, // stackPriority 13 — tabular row sampling (lighter than headroom)
+@@ -65,6 +66,7 @@ export function aggressivenessOf(engineOrMode: string): number {
+ const REDUCTION_FACTOR: Record<string, number> = {
+   "session-dedup": 0.95,
+   ccr: 0.9, // conservative: only replaces a block when the marker is shorter than it
++  "append-preserving-ccr": 0.9, // no-op below its context-window trigger; archives only past it
+   rtk: 0.85,
+   "codex-responses": 0.84, // stackPriority 12 (#8010) — lossless-first, bounded diagnostic trims
+   ionizer: 0.83, // row sampling, lighter than headroom's full tabular compaction
+diff --git a/open-sse/services/compression/contextRollover/currentPrompt.ts b/open-sse/services/compression/contextRollover/currentPrompt.ts
+new file mode 100644
+index 00000000..e743783d
+--- /dev/null
++++ b/open-sse/services/compression/contextRollover/currentPrompt.ts
+@@ -0,0 +1,94 @@
++import { applyCompressionAsync } from "../strategySelector.ts";
++import { createCompressionStats } from "../stats.ts";
++import type { CompressionConfig, CompressionResult } from "../types.ts";
++
++type MessageLike = {
++  role?: unknown;
++  content?: unknown;
++  tool_calls?: unknown;
++  [key: string]: unknown;
++};
++
++function hasTextPromptContent(content: unknown): boolean {
++  if (typeof content === "string") return true;
++  return (
++    Array.isArray(content) &&
++    content.some(
++      (part) =>
++        !!part &&
++        typeof part === "object" &&
++        "text" in part &&
++        typeof (part as { text?: unknown }).text === "string"
++    )
++  );
++}
++
++/** The current prompt is the final direct user message; replayed history is never selected. */
++export function findCurrentPromptIndex(messages: MessageLike[]): number {
++  const last = messages.at(-1);
++  if (!last || last.role !== "user" || !hasTextPromptContent(last.content)) return -1;
++  if (Array.isArray(last.tool_calls) || last.function_call) return -1;
++  if (typeof last.content === "string" && last.content.startsWith("[CCR retrieve ")) return -1;
++  if (Array.isArray(last.content) && last.content.some((part) => part?.type === "tool_result"))
++    return -1;
++  return messages.length - 1;
++}
++
++/**
++ * Runs only the explicitly selected context-rollover engines against the newest direct
++ * user message. The replayed request prefix is copied unchanged.
++ */
++export async function applyCurrentPromptPipeline(
++  body: Record<string, unknown>,
++  pipeline: string[],
++  options: { model?: string; principalId?: string; provider?: string } = {}
++): Promise<CompressionResult> {
++  if (!Array.isArray(body.messages)) {
++    return { body, compressed: false, stats: null };
++  }
++  const messages = body.messages as MessageLike[];
++  const index = findCurrentPromptIndex(messages);
++  if (index < 0) return { body, compressed: false, stats: null };
++
++  const current = messages[index];
++  if (pipeline.length === 0) {
++    return {
++      body,
++      compressed: false,
++      stats: createCompressionStats({ messages: [current] }, { messages: [current] }, "stacked", [
++        "no-current-message-passes-selected",
++      ]),
++    };
++  }
++
++  const result = await applyCompressionAsync({ messages: [current] }, "stacked", {
++    model: options.model,
++    principalId: options.principalId,
++    provider: options.provider,
++    config: {
++      enabled: true,
++      stackedPipeline: pipeline.map((engine) => ({ engine })),
++    } as CompressionConfig,
++  });
++  const rewritten = Array.isArray(result.body.messages)
++    ? (result.body.messages as MessageLike[])
++    : [];
++  const stats =
++    result.stats ??
++    createCompressionStats(
++      { messages: [current] },
++      { messages: [current] },
++      "stacked",
++      pipeline.map((engine) => `${engine}-no-change`)
++    );
++  if (rewritten.length === 0) return { body, compressed: false, stats };
++  const changed = JSON.stringify(rewritten[0]) !== JSON.stringify(current);
++  if (!changed) return { body, compressed: false, stats };
++  return {
++    ...result,
++    body: {
++      ...body,
++      messages: [...messages.slice(0, index), ...rewritten, ...messages.slice(index + 1)],
++    },
++  };
++}
+diff --git a/open-sse/services/compression/contextRollover/scope.ts b/open-sse/services/compression/contextRollover/scope.ts
+new file mode 100644
+index 00000000..8a79d0fe
+--- /dev/null
++++ b/open-sse/services/compression/contextRollover/scope.ts
+@@ -0,0 +1,29 @@
++import type { ContextRolloverConfig } from "../types.ts";
++
++export type { ContextRolloverConfig } from "../types.ts";
++
++export interface ContextRolloverTarget {
++  provider: string | null | undefined;
++  model: string | null | undefined;
++}
++
++function normalized(value: string | null | undefined): string {
++  return value?.trim().toLowerCase() ?? "";
++}
++
++/**
++ * True when context rollover owns context handling for this request target: the feature is
++ * enabled and the `provider/model` key is not in `excludedModelKeys`. Exclusion is model-based
++ * on purpose, so every execution leg of a routing combo is judged by its own model.
++ */
++export function isContextRolloverTarget(
++  config: Pick<ContextRolloverConfig, "enabled" | "excludedModelKeys"> | null | undefined,
++  target: ContextRolloverTarget
++): boolean {
++  if (!config?.enabled) return false;
++  const modelKey = [normalized(target.provider), normalized(target.model)]
++    .filter(Boolean)
++    .join("/");
++  const excluded = new Set((config.excludedModelKeys ?? []).map(normalized).filter(Boolean));
++  return !excluded.has(modelKey);
++}
+diff --git a/open-sse/services/compression/engines/appendPreservingCcr/index.ts b/open-sse/services/compression/engines/appendPreservingCcr/index.ts
+new file mode 100644
+index 00000000..ee7aab19
+--- /dev/null
++++ b/open-sse/services/compression/engines/appendPreservingCcr/index.ts
+@@ -0,0 +1,471 @@
++import { createCompressionStats, estimateCompressionTokens } from "../../stats.ts";
++import { DEFAULT_APPEND_PRESERVING_CCR_CONFIG, type CompressionResult } from "../../types.ts";
++import { tryStoreBlock } from "../ccr/index.ts";
++import {
++  CCR_PROTOCOL_MARKER_SENTINEL,
++  resolveCcrRetrieveToolName,
++} from "../ccr/protocolInstruction.ts";
++import type {
++  CompressionEngine,
++  CompressionEngineApplyOptions,
++  EngineConfigField,
++  EngineValidationResult,
++} from "../types.ts";
++
++const ENGINE_ID = "append-preserving-ccr";
++
++type MessageLike = {
++  role?: unknown;
++  content?: unknown;
++  tool_calls?: unknown;
++  [key: string]: unknown;
++};
++
++function isCcrMarker(content: unknown): content is string {
++  return (
++    typeof content === "string" &&
++    /^\[CCR (?:retrieve|archive) hash=[0-9a-f]{24} chars=\d+\]/.test(content)
++  );
++}
++
++function hasToolCall(message: MessageLike): boolean {
++  return (
++    Array.isArray(message.tool_calls) ||
++    Boolean(message.function_call && typeof message.function_call === "object")
++  );
++}
++
++function isToolResult(message: MessageLike | undefined): boolean {
++  return message?.role === "tool" || message?.role === "function";
++}
++
++function isArchivableMessage(message: MessageLike): boolean {
++  return (
++    ["system", "developer", "user", "assistant", "tool", "function"].includes(
++      String(message.role)
++    ) &&
++    (message.content !== undefined || (message.role === "assistant" && hasToolCall(message))) &&
++    !isCcrMarker(message.content) &&
++    !(
++      typeof message.content === "string" &&
++      (message.content.startsWith(CCR_PROTOCOL_MARKER_SENTINEL) ||
++        message.content.startsWith(CCR_ROLLOVER_SENTINEL))
++    )
++  );
++}
++
++function buildArchiveMarker(hash: string, chars: number): string {
++  return `[CCR retrieve hash=${hash} chars=${chars}]`;
++}
++
++function splitArchiveSections(text: string, maxChars: number): string[] {
++  if (text.length <= maxChars) return [text];
++  const sections: string[] = [];
++  let start = 0;
++  while (start < text.length) {
++    const tentativeEnd = Math.min(text.length, start + maxChars);
++    if (tentativeEnd === text.length) {
++      sections.push(text.slice(start));
++      break;
++    }
++    const whitespace = text.lastIndexOf(" ", tentativeEnd);
++    const newline = text.lastIndexOf("\n", tentativeEnd);
++    const boundary = Math.max(whitespace, newline);
++    const end = boundary > start + Math.floor(maxChars / 2) ? boundary + 1 : tentativeEnd;
++    sections.push(text.slice(start, end));
++    start = end;
++  }
++  return sections;
++}
++
++function sectionPreview(text: string): string {
++  return text.replace(/\s+/g, " ").trim().slice(0, 360);
++}
++
++type ArchiveUnit = { kind: "exchange" | "special"; messages: MessageLike[] };
++
++function isPlainConversationMessage(message: MessageLike): boolean {
++  return (
++    (message.role === "user" || message.role === "assistant") &&
++    typeof message.content === "string" &&
++    !hasToolCall(message)
++  );
++}
++
++/** Keep exchanges intact; split out system/developer blocks and tool-call chains in order. */
++function buildArchiveUnits(messages: MessageLike[]): Array<{ start: number; unit: ArchiveUnit }> {
++  const units: Array<{ start: number; unit: ArchiveUnit }> = [];
++  for (let index = 0; index < messages.length; index++) {
++    const current = messages[index];
++    if (!isArchivableMessage(current)) continue;
++
++    const next = messages[index + 1];
++    if (
++      current.role === "user" &&
++      isPlainConversationMessage(current) &&
++      next?.role === "assistant" &&
++      isPlainConversationMessage(next)
++    ) {
++      units.push({ start: index, unit: { kind: "exchange", messages: [current, next] } });
++      index++;
++      continue;
++    }
++
++    if (isPlainConversationMessage(current)) {
++      // A boundary may cut between the user prompt and assistant reply (or a
++      // tool call may sit between them). Preserve that message as its own
++      // role-aware block rather than leaving an arbitrarily large orphan live.
++      units.push({ start: index, unit: { kind: "special", messages: [current] } });
++      continue;
++    }
++
++    if (hasToolCall(current)) {
++      const chain = [current];
++      let cursor = index + 1;
++      while (cursor < messages.length && isToolResult(messages[cursor])) {
++        chain.push(messages[cursor]);
++        cursor++;
++      }
++      units.push({ start: index, unit: { kind: "special", messages: chain } });
++      while (index + 1 < cursor) index++;
++      continue;
++    }
++
++    if (isToolResult(current)) {
++      const start = index;
++      const chain = [current];
++      while (isToolResult(messages[index + 1])) chain.push(messages[++index]);
++      units.push({ start, unit: { kind: "special", messages: chain } });
++      continue;
++    }
++
++    if (current.role === "system" || current.role === "developer") {
++      units.push({ start: index, unit: { kind: "special", messages: [current] } });
++    }
++  }
++  return units;
++}
++
++function encodeArchiveUnit(unit: ArchiveUnit): { text: string; preview: string } {
++  if (unit.kind === "exchange") {
++    const [user, assistant] = unit.messages;
++    const text = `${String(user.content)}\n\n${String(assistant.content)}`;
++    return { text, preview: sectionPreview(String(user.content)) };
++  }
++  const text = JSON.stringify({
++    format: "omniroute-ccr-message-block-v1",
++    messages: unit.messages,
++  });
++  const preview = unit.messages
++    .map((message) => {
++      const content =
++        typeof message.content === "string"
++          ? message.content
++          : Array.isArray(message.content)
++            ? message.content
++                .map((part) =>
++                  part &&
++                  typeof part === "object" &&
++                  typeof (part as Record<string, unknown>).text === "string"
++                    ? (part as Record<string, unknown>).text
++                    : ""
++                )
++                .filter(Boolean)
++                .join(" ")
++            : "";
++      const toolNames = Array.isArray(message.tool_calls)
++        ? message.tool_calls
++            .map((call) =>
++              call && typeof call === "object"
++                ? (call as Record<string, unknown>).function
++                : undefined
++            )
++            .map((fn) => (fn && typeof fn === "object" ? (fn as Record<string, unknown>).name : ""))
++            .filter((name): name is string => typeof name === "string")
++            .join(", ")
++        : message.function_call && typeof message.function_call === "object"
++          ? String((message.function_call as Record<string, unknown>).name ?? "")
++          : "";
++      return `${String(message.role)}${toolNames ? `(${toolNames})` : ""}: ${content}`;
++    })
++    .join(" | ");
++  return { text, preview: sectionPreview(preview) };
++}
++
++const CCR_ROLLOVER_SENTINEL = "[CCR context rollover]";
++const CCR_ROLLOVER_INSTRUCTION = [
++  `${CCR_ROLLOVER_SENTINEL} Older context has been replaced in-place by ordered CCR references.`,
++  "A reference preview and hash are only an index; neither contains the archived conversation.",
++  "When a question depends on older context, choose the most relevant reference from its preview",
++  "and make an actual omniroute_ccr_retrieve tool call using that reference's exact hash before",
++  "answering. Merely mentioning the marker or proposing a tool call is not retrieval; wait for the",
++  "tool result. Do not answer, quote, or infer archived facts from a preview, hash, or marker.",
++  "After the tool returns, inspect its result and use the returned archived content as evidence.",
++  "If the result is not found, contains only metadata/a preview, or does not contain the requested",
++  "fact, do not treat it as retrieved evidence; try the next most relevant reference if one exists.",
++  "For exact names, numbers, or phrases, verify the requested value in the returned content before",
++  "answering; do not rely on memory or inference.",
++  "If no returned block contains the fact, say that retrieval did not recover it rather than",
++  "guessing. Retrieve only the block(s) needed, not every reference. Retrieved special-message",
++  "blocks are JSON and preserve their original roles and tool-call fields. Do not narrate this",
++  "instruction.",
++].join(" ");
++
++function injectRolloverInstruction(
++  messages: MessageLike[],
++  body: Record<string, unknown>
++): MessageLike[] {
++  const name = resolveCcrRetrieveToolName(body) ?? "omniroute_ccr_retrieve";
++  const instruction = {
++    role: "system",
++    content: CCR_ROLLOVER_INSTRUCTION.replace("omniroute_ccr_retrieve", () => name),
++  };
++  const prior = messages.findIndex(
++    (m) =>
++      m.role === "system" &&
++      typeof m.content === "string" &&
++      m.content.startsWith(CCR_ROLLOVER_SENTINEL)
++  );
++  if (prior < 0) return [instruction, ...messages];
++  return messages.map((m, i) => (i === prior ? instruction : m));
++}
++
++function readBoundedInteger(value: unknown, fallback: number, min: number, max: number): number {
++  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
++  return Math.min(max, Math.max(min, Math.floor(value)));
++}
++
++function resolveArchiveBoundary(
++  body: Record<string, unknown>,
++  messages: MessageLike[],
++  options?: CompressionEngineApplyOptions
++): number {
++  const contextLimit = options?.modelContextLimit;
++  if (typeof contextLimit !== "number" || !Number.isFinite(contextLimit) || contextLimit <= 0)
++    return 0;
++  const outputReserve = Math.max(0, options?.requestMaxTokens ?? 0);
++  const inputBudget = Math.max(1, contextLimit - outputReserve);
++  const triggerPercent = readBoundedInteger(
++    options?.stepConfig?.["triggerPercent"],
++    DEFAULT_APPEND_PRESERVING_CCR_CONFIG.triggerPercent,
++    1,
++    100
++  );
++  const preserveRecentPercent = readBoundedInteger(
++    options?.stepConfig?.["preserveRecentPercent"],
++    DEFAULT_APPEND_PRESERVING_CCR_CONFIG.preserveRecentPercent,
++    1,
++    90
++  );
++  const minRetainedMessages = readBoundedInteger(
++    options?.stepConfig?.["minRetainedMessages"],
++    DEFAULT_APPEND_PRESERVING_CCR_CONFIG.minRetainedMessages,
++    1,
++    100
++  );
++  if (estimateCompressionTokens(body) < inputBudget * (triggerPercent / 100)) {
++    return 0;
++  }
++
++  const maxBoundary = Math.max(0, messages.length - minRetainedMessages);
++  if (maxBoundary === 0) return 0;
++
++  const tailBudget = inputBudget * (preserveRecentPercent / 100);
++  let tailTokens = 0;
++  for (let index = messages.length - 1; index >= 0; index--) {
++    tailTokens += estimateCompressionTokens({ messages: [messages[index]] });
++    if (tailTokens > tailBudget) return Math.min(index + 1, maxBoundary);
++  }
++  return 0;
++}
++
++const SCHEMA: EngineConfigField[] = [
++  {
++    key: "triggerPercent",
++    type: "number",
++    label: "Archive trigger percent",
++    description: "Start archiving when the input reaches this percent of the context budget.",
++    defaultValue: 90,
++    min: 1,
++    max: 100,
++  },
++  {
++    key: "preserveRecentPercent",
++    type: "number",
++    label: "Direct tail percent",
++    description: "Keep this recent portion of the input context as direct messages.",
++    defaultValue: 10,
++    min: 1,
++    max: 90,
++  },
++  {
++    key: "minArchiveChars",
++    type: "number",
++    label: "Minimum archive characters",
++    description: "Only replace eligible history when the resulting archive is at least this large.",
++    defaultValue: DEFAULT_APPEND_PRESERVING_CCR_CONFIG.minArchiveChars,
++    min: 1,
++    max: 1_000_000,
++  },
++  {
++    key: "minRetainedMessages",
++    type: "number",
++    label: "Minimum direct messages",
++    description:
++      "Keep at least this many recent messages direct, even when the tail budget is small.",
++    defaultValue: DEFAULT_APPEND_PRESERVING_CCR_CONFIG.minRetainedMessages,
++    min: 1,
++    max: 100,
++  },
++  {
++    key: "maxArchiveSectionChars",
++    type: "number",
++    label: "Archive section size",
++    description: "Split older exchanges into independently retrievable CCR sections.",
++    defaultValue: DEFAULT_APPEND_PRESERVING_CCR_CONFIG.maxArchiveSectionChars,
++    min: 1_000,
++    max: 1_000_000,
++  },
++];
++
++function validateConfig(config: Record<string, unknown>): EngineValidationResult {
++  for (const [key, min, max] of [
++    ["triggerPercent", 1, 100],
++    ["preserveRecentPercent", 1, 90],
++    ["minArchiveChars", 1, 1_000_000],
++    ["minRetainedMessages", 1, 100],
++    ["maxArchiveSectionChars", 1_000, 1_000_000],
++  ] as const) {
++    const percentage = config[key];
++    if (
++      percentage !== undefined &&
++      (typeof percentage !== "number" || percentage < min || percentage > max)
++    ) {
++      return { valid: false, errors: [`${key} must be between ${min} and ${max}`] };
++    }
++  }
++  return { valid: true, errors: [] };
++}
++
++export const appendPreservingCcrEngine: CompressionEngine = {
++  id: ENGINE_ID,
++  name: "Append-Preserving CCR",
++  description: "Archives eligible old conversation segments into ordered CCR references.",
++  icon: "archive",
++  targets: ["messages"],
++  stackable: true,
++  stackPriority: 4,
++  metadata: {
++    id: ENGINE_ID,
++    name: "Append-Preserving CCR",
++    description:
++      "Archives ordered conversation and special-message blocks while preserving the live tail.",
++    inputScope: "messages",
++    targetLatencyMs: 2,
++    supportsPreview: true,
++    stable: true,
++  },
++
++  apply(body: Record<string, unknown>, options?: CompressionEngineApplyOptions): CompressionResult {
++    const messages = body["messages"];
++    if (!Array.isArray(messages)) return { body, compressed: false, stats: null };
++
++    let boundary = resolveArchiveBoundary(body, messages as MessageLike[], options);
++    const allUnits = buildArchiveUnits(messages as MessageLike[]);
++    for (const { start, unit } of allUnits) {
++      const end = start + unit.messages.length;
++      if (start < boundary && boundary < end) {
++        // Never split an exchange or a tool-call/result chain across archive/live.
++        boundary = start;
++        break;
++      }
++    }
++    const candidates = messages.slice(0, boundary) as MessageLike[];
++    const minArchiveChars = readBoundedInteger(
++      options?.stepConfig?.["minArchiveChars"],
++      DEFAULT_APPEND_PRESERVING_CCR_CONFIG.minArchiveChars,
++      1,
++      1_000_000
++    );
++    const maxArchiveSectionChars = readBoundedInteger(
++      options?.stepConfig?.["maxArchiveSectionChars"],
++      DEFAULT_APPEND_PRESERVING_CCR_CONFIG.maxArchiveSectionChars,
++      1_000,
++      1_000_000
++    );
++    const markersByStart = new Map<number, { count: number; markers: MessageLike[] }>();
++    for (const { start, unit } of buildArchiveUnits(candidates)) {
++      const { text: archivedText, preview } = encodeArchiveUnit(unit);
++      if (archivedText.length < minArchiveChars) continue;
++      // Special messages are atomic: never split a tool call from its result or
++      // turn one structured system block into fragments that cannot be parsed.
++      const sections =
++        unit.kind === "special"
++          ? [archivedText]
++          : splitArchiveSections(archivedText, maxArchiveSectionChars);
++      const markers: MessageLike[] = [];
++      for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
++        const section = sections[sectionIndex];
++        const stored = tryStoreBlock(section, options?.principalId, {
++          source: "compression",
++          contentType:
++            unit.kind === "special"
++              ? "application/json; purpose=append-preserving-message-block"
++              : "text/plain; purpose=append-preserving-history-section",
++        });
++        if (!stored.stored) continue;
++        const sectionLabel =
++          sections.length > 1 ? `Section ${sectionIndex + 1}/${sections.length}. ` : "";
++        const sectionPreviewText = sections.length > 1 ? sectionPreview(section) : preview;
++        const detail = `\n${sectionLabel}Preview: ${sectionPreviewText}`;
++        markers.push({
++          role: "assistant",
++          content: `${buildArchiveMarker(stored.hash, section.length)}${detail}`,
++        });
++      }
++      // Never replace an exchange partially: an omitted section would make the
++      // ordered archive lossy even though the remaining markers are valid.
++      if (markers.length === sections.length) {
++        markersByStart.set(start, { count: unit.messages.length, markers });
++      }
++    }
++    if (markersByStart.size === 0) return { body, compressed: false, stats: null };
++
++    const newMessages: MessageLike[] = [];
++    for (let index = 0; index < messages.length; index++) {
++      const replacement = markersByStart.get(index);
++      if (replacement) {
++        newMessages.push(...replacement.markers);
++        index += replacement.count - 1;
++        continue;
++      }
++      newMessages.push(messages[index] as MessageLike);
++    }
++
++    const newBody = { ...body, messages: injectRolloverInstruction(newMessages, body) };
++    return {
++      body: newBody,
++      compressed: true,
++      stats: createCompressionStats(
++        body,
++        newBody,
++        "stacked",
++        [ENGINE_ID],
++        ["append-preserving-ccr-archived-history"],
++        0
++      ),
++    };
++  },
++
++  compress(body: Record<string, unknown>, config?: Record<string, unknown>): CompressionResult {
++    return this.apply(body, { stepConfig: config ?? {} });
++  },
++
++  getConfigSchema(): EngineConfigField[] {
++    return SCHEMA;
++  },
++
++  validateConfig,
++};
++
++export { resetCcrStore, retrieveBlock } from "../ccr/index.ts";
+diff --git a/open-sse/services/compression/engines/index.ts b/open-sse/services/compression/engines/index.ts
+index f2626570..2404c10d 100644
+--- a/open-sse/services/compression/engines/index.ts
++++ b/open-sse/services/compression/engines/index.ts
+@@ -4,6 +4,7 @@ import { rtkEngine } from "./rtk/index.ts";
+ import { sessionDedupEngine } from "./session-dedup/index.ts";
+ import { headroomEngine } from "./headroom/index.ts";
+ import { ccrEngine } from "./ccr/index.ts";
++import { appendPreservingCcrEngine } from "./appendPreservingCcr/index.ts";
+ import { llmlinguaEngine } from "./llmlingua/index.ts";
+ import { leanCtxEngine } from "./leanCtx/index.ts";
+ import { ionizerEngine } from "./ionizer/index.ts";
+@@ -33,6 +34,7 @@ export function registerBuiltinCompressionEngines(): void {
+     { id: "session-dedup", engine: sessionDedupEngine },
+     { id: "headroom", engine: headroomEngine },
+     { id: "ccr", engine: ccrEngine },
++    { id: "append-preserving-ccr", engine: appendPreservingCcrEngine },
+     { id: "llmlingua", engine: llmlinguaEngine },
+     { id: "lean-ctx", engine: leanCtxEngine },
+     { id: "ionizer", engine: ionizerEngine },
+diff --git a/open-sse/services/compression/engines/types.ts b/open-sse/services/compression/engines/types.ts
+index bea68b18..6015d4f9 100644
+--- a/open-sse/services/compression/engines/types.ts
++++ b/open-sse/services/compression/engines/types.ts
+@@ -66,6 +66,10 @@ export interface CompressionEngineApplyOptions {
+   rtkStructuralRenderersEnabled?: boolean;
+   /** Authenticated principal (API key id) making the request. Used by CCR to scope its store. */
+   principalId?: string;
++  /** Resolved context window for the selected upstream model. */
++  modelContextLimit?: number | null;
++  /** Requested output-token reservation, excluded from the input context budget. */
++  requestMaxTokens?: number | null;
+   /** Provider resolvido do alvo. A contabilidade do omniglyph depende dele:
+    *  Anthropic reporta input/cache em buckets disjuntos, OpenAI/xAI reportam
+    *  cached como subconjunto do input. Ausente => `unknown` (falha fechado). */
+diff --git a/open-sse/services/compression/types.ts b/open-sse/services/compression/types.ts
+index ec76f0bd..2ab8a112 100644
+--- a/open-sse/services/compression/types.ts
++++ b/open-sse/services/compression/types.ts
+@@ -265,6 +265,8 @@ export interface CompressionConfig {
+   sessionDedup?: SessionDedupConfig;
+   /** CCR (context-cache-retrieval) detail settings (minChars / retrievalRampFactor, #8388). */
+   ccr?: CcrConfig;
++  /** Opt-in context rollover: archives old history into ordered CCR markers (default off). */
++  contextRollover?: ContextRolloverConfig;
+   /** Provider-delegated context editing (Claude/Anthropic only). */
+   contextEditing?: ContextEditingConfig;
+   /** Opt-in cache-aligned live-zone compression (default disabled). */
+@@ -664,6 +666,48 @@ export const DEFAULT_CCR_CONFIG: CcrConfig = {
+   retrievalRampFactor: 2,
+ };
+ 
++/** Thresholds of the append-preserving CCR engine (`append-preserving-ccr`). */
++export interface AppendPreservingCcrConfig {
++  /** Archive eligible history once this share of the input budget is used. */
++  triggerPercent: number;
++  /** Keep this share of the input budget as direct recent context. */
++  preserveRecentPercent: number;
++  /** Do not create a retrieval marker for a smaller archive. */
++  minArchiveChars: number;
++  /** Keep at least this many most-recent messages direct. */
++  minRetainedMessages: number;
++  /** Maximum characters in one independently retrievable history section. */
++  maxArchiveSectionChars: number;
++}
++
++export const DEFAULT_APPEND_PRESERVING_CCR_CONFIG: AppendPreservingCcrConfig = {
++  triggerPercent: 90,
++  preserveRecentPercent: 10,
++  minArchiveChars: 600,
++  minRetainedMessages: 2,
++  maxArchiveSectionChars: 32_000,
++};
++
++/**
++ * Context rollover: when enabled, the append-preserving CCR engine owns context handling
++ * for every target except the excluded models. Old history is archived into ordered CCR
++ * markers so the replayed prefix stays byte-stable for provider KV/prompt caching.
++ */
++export interface ContextRolloverConfig extends AppendPreservingCcrConfig {
++  enabled: boolean;
++  /** `provider/model` keys that keep the normal compression pipeline. */
++  excludedModelKeys: string[];
++  /** Engines applied only to the newest user prompt, never to the replayed prefix. */
++  currentPromptPipeline: string[];
++}
++
++export const DEFAULT_CONTEXT_ROLLOVER_CONFIG: ContextRolloverConfig = {
++  ...DEFAULT_APPEND_PRESERVING_CCR_CONFIG,
++  enabled: false,
++  excludedModelKeys: [],
++  currentPromptPipeline: [],
++};
++
+ export type { McpAccessibilityConfig } from "./engines/mcpAccessibility/constants.ts";
+ export {
+   DEFAULT_MCP_ACCESSIBILITY_CONFIG,
+diff --git a/src/app/(dashboard)/dashboard/analytics/CompressionAnalyticsTab.tsx b/src/app/(dashboard)/dashboard/analytics/CompressionAnalyticsTab.tsx
+index ef99f9dd..8a958b61 100644
+--- a/src/app/(dashboard)/dashboard/analytics/CompressionAnalyticsTab.tsx
++++ b/src/app/(dashboard)/dashboard/analytics/CompressionAnalyticsTab.tsx
+@@ -17,6 +17,7 @@ import { useProviderNodeMap, resolveProviderName } from "@/lib/display/useProvid
+ import SegmentedControl from "@/shared/components/SegmentedControl";
+ import Card from "@/shared/components/Card";
+ import Icon from "@/shared/components/Icon";
++import RolloverReport from "./RolloverReport";
+ import ContextTokenChart from "./ContextTokenChart";
+ 
+ interface CompressionAnalyticsSummary {
+@@ -154,16 +155,21 @@ export default function CompressionAnalyticsTab() {
+   const nodeMap = useProviderNodeMap();
+ 
+   useEffect(() => {
+-    fetch(`/api/analytics/compression?since=${since}`)
+-      .then((r) => r.json())
++    const controller=new AbortController();
++    setError(null);
++    fetch(`/api/analytics/compression?since=${since}`,{signal:controller.signal})
++      .then((r) => {if(!r.ok)throw Error("Compression analytics unavailable");return r.json();})
+       .then((d) => {
++        if(controller.signal.aborted)return;
+         setStats(d);
+         setLoading(false);
+       })
+       .catch((e) => {
++        if(controller.signal.aborted)return;
+         setError(e.message);
+         setLoading(false);
+       });
++    return ()=>controller.abort();
+   }, [since]);
+ 
+   if (loading) {
+@@ -177,11 +183,14 @@ export default function CompressionAnalyticsTab() {
+ 
+   if (error || !stats) {
+     return (
++      <>
++      <RolloverReport since={since}/>
+       <Card className="p-6 text-center text-text-muted">
+         <Icon name="compress" size={32} className="mb-2 block" />
+         {error || t("compressionAnalyticsNoDataYet")}
+         <p className="text-xs mt-2">{t("compressionAnalyticsNoDataDescription")}</p>
+       </Card>
++      </>
+     );
+   }
+ 
+@@ -211,6 +220,10 @@ export default function CompressionAnalyticsTab() {
+         className="w-fit"
+       />
+ 
++      <RolloverReport since={since}/>
++      <details>
++      <summary className="cursor-pointer font-medium text-sm text-text-muted">All compression engines · {totalAttempts.toLocaleString()} attempts</summary>
++      <div className="mt-5 flex flex-col gap-6">
+       {/* KPI tiles: kit StatRow, compact — 3 columns, 2 up to 64rem and 1 up to 42rem (kit responsive rule) */}
+       <StatRow size="sm" columns={3}>
+         <StatCard
+@@ -423,6 +436,8 @@ export default function CompressionAnalyticsTab() {
+           })}
+         </span>
+       </div>
++      </div>
++      </details>
+     </div>
+   );
+ }
+diff --git a/src/app/(dashboard)/dashboard/analytics/RolloverReport.tsx b/src/app/(dashboard)/dashboard/analytics/RolloverReport.tsx
+new file mode 100644
+index 00000000..12570a6d
+--- /dev/null
++++ b/src/app/(dashboard)/dashboard/analytics/RolloverReport.tsx
+@@ -0,0 +1,414 @@
++"use client";
++import { useState, useEffect } from "react";
++import type { Sample } from "@/lib/db/rolloverReport";
++import { contextBar, wins } from "./rolloverMetrics";
++import styles from "./rollover.module.css";
++
++type Settings = {
++  enabled: boolean;
++  contextRollover?: {
++    enabled: boolean;
++    triggerPercent: number;
++    preserveRecentPercent: number;
++    minRetainedMessages: number;
++  };
++};
++const fmt = (x: number | null) => (x == null ? "—" : Math.round(x).toLocaleString());
++const percent = (x: number | null) => (x == null ? "—" : x.toFixed(1) + "%");
++const keyOf = (s: Sample) => s.provider + "/" + s.model;
++const reason: Record<string, string> = {
++  archived: "History archived",
++  "no-tool": "Retrieval tool missing",
++  "no-limit": "Window unknown",
++  "opt-out": "Request opted out",
++  excluded: "Model excluded",
++  "prompt-only": "Prompt cleanup only",
++  "no-change": "History unchanged",
++};
++function outcome(s: Sample) {
++  if (!s.blocks) return reason[s.reason] ?? "No archive";
++  return {
++    direct: "No fetch · win",
++    fetch: "Fetch requested",
++    followup: "After fetch",
++    other: "Other tool",
++    unknown: "Unverified",
++    failed: "Incomplete",
++  }[s.outcome];
++}
++function Gauge({ sample: s }: { sample: Sample }) {
++  const bar = contextBar(s);
++  return (
++    <div>
++      <div className={styles.top}>
++        <div>
++          <small>Latest request</small>
++          <h3>{s.model}</h3>
++          <span>
++            {s.provider} · {new Date(s.at).toLocaleString()}
++          </span>
++        </div>
++        <div className={styles.right}>
++          <strong>
++            {fmt(bar.used)} <span>/ {fmt(s.limit)}</span>
++          </strong>
++          <span>{bar.measured ? "provider-reported prompt tokens" : "estimated input tokens"}</span>
++        </div>
++      </div>
++      {s.limit && bar.usedPct != null ? (
++        <div
++          role="img"
++          aria-label={
++            fmt(bar.used) +
++            " used, " +
++            fmt(bar.free) +
++            " free including " +
++            fmt(bar.recovered) +
++            " reclaimed"
++          }
++          className={styles.track}
++        >
++          <div className={styles.used} style={{ width: bar.usedPct + "%" }} />
++          <div className={styles.saved} style={{ width: bar.coveredPct + "%" }} />
++          {bar.triggerPct != null && (
++            <i
++              style={{ left: bar.triggerPct + "%" }}
++              title={"Archive trigger at " + fmt(s.trigger) + " tokens"}
++            />
++          )}
++        </div>
++      ) : (
++        <p>Window unavailable. Set a model context limit to measure headroom.</p>
++      )}
++      <div className={styles.grid}>
++        <div>
++          <small>
++            <b className={styles.used} />
++            Current context
++          </small>
++          <strong>{fmt(bar.used)}</strong>
++          <span>{percent(bar.usedPct)} of the window</span>
++        </div>
++        <div>
++          <small>
++            <b className={styles.saved} />
++            Rollover coverage
++          </small>
++          <strong>{fmt(s.reclaimed)}</strong>
++          <span>
++            {s.blocks} references ·{" "}
++            {s.reclaimed < 0 ? "added overhead" : "estimated tokens removed"}
++          </span>
++        </div>
++        <div>
++          <small>
++            <b className={styles.free} />
++            Free context
++          </small>
++          <strong>{fmt(bar.free)}</strong>
++          <span>
++            {bar.free === null
++              ? "Unknown window"
++              : fmt(bar.untouched) + " unused + " + fmt(bar.recovered) + " reclaimed"}
++          </span>
++        </div>
++      </div>
++      <div className={styles.note}>
++        {reason[s.reason] ?? "Inactive"}
++        {s.compacted ? " · Last-resort compaction attempted" : ""}
++        {s.trigger > 0 ? " · Trigger at " + fmt(s.trigger) + " tokens" : ""}
++        {s.reason === "no-tool"
++          ? " · Advertise omniroute_ccr_retrieve in the request to enable rollover."
++          : ""}
++        {s.reclaimed > bar.recovered && s.limit
++          ? " · Only reclaimed tokens inside the window are shaded."
++          : ""}{" "}
++        Free space includes room for the reply.
++      </div>
++    </div>
++  );
++}
++export function ReportBody({ samples }: { samples: Sample[] }) {
++  const [filter, setFilter] = useState("");
++  const options = [...new Set(samples.map(keyOf))];
++  const rows = filter ? samples.filter((s) => keyOf(s) === filter) : samples;
++  const stats = wins(rows);
++  return (
++    <>
++      {(options.length > 1 || filter) && (
++        <select aria-label="Model" value={filter} onChange={(e) => setFilter(e.target.value)}>
++          <option value="">All models</option>
++          {options.map((x) => (
++            <option key={x}>{x}</option>
++          ))}
++        </select>
++      )}
++      {rows.length ? (
++        <Gauge sample={rows[0]} />
++      ) : (
++        <div className={styles.blank}>
++          <h3>Waiting for a request</h3>
++          <p>
++            Send a chat through this instance with rollover enabled. The latest input, archive
++            coverage and remaining space will appear here.
++          </p>
++        </div>
++      )}
++      <div className={styles.results}>
++        <div>
++          <small>No-fetch win rate</small>
++          <strong>{percent(stats.rate)}</strong>
++          <span>
++            {stats.direct} direct answers · {stats.fetches} fetch requests
++          </span>
++        </div>
++        <div>
++          <small>Unscored archive requests</small>
++          <strong>{fmt(stats.unscored)}</strong>
++          <span>Other tools, incomplete or unverified</span>
++        </div>
++        <div>
++          <small>Provider KV cache reads</small>
++          <strong>{stats.reported ? fmt(stats.cache) : "—"}</strong>
++          <span>
++            {stats.reported
++              ? "Tokens across " + fmt(stats.reported) + " usage reports"
++              : "No cache usage reported"}
++          </span>
++        </div>
++      </div>
++      <p className={styles.note}>
++        A win is a completed answer with archive references and no observed retrieval call. The rate
++        uses wins and fetch requests only. Follow-ups after a fetch are excluded. A provider cache
++        read does not affect this score.
++      </p>
++      {rows.length > 0 && (
++        <>
++          <div className={styles.top}>
++            <h4>Recent requests</h4>
++            <span>
++              Latest {Math.min(20, rows.length)} of {fmt(rows.length)} recorded
++            </span>
++          </div>
++          <div
++            className={styles.scroll}
++            tabIndex={0}
++            role="region"
++            aria-label="Recent rollover requests"
++          >
++            <table>
++              <thead>
++                <tr>
++                  {[
++                    "Time",
++                    "Model",
++                    "Used",
++                    "Removed",
++                    "Free",
++                    "References",
++                    "KV read",
++                    "First token",
++                    "Result",
++                  ].map((x) => (
++                    <th key={x}>{x}</th>
++                  ))}
++                </tr>
++              </thead>
++              <tbody>
++                {rows.slice(0, 20).map((s, i) => (
++                  <tr key={s.at + "-" + i}>
++                    <td title={new Date(s.at).toLocaleString()}>
++                      {new Date(s.at).toLocaleTimeString()}
++                    </td>
++                    <td title={keyOf(s)}>{s.model}</td>
++                    <td>{fmt(contextBar(s).used)}</td>
++                    <td>{fmt(s.reclaimed)}</td>
++                    <td>{fmt(contextBar(s).free)}</td>
++                    <td>{fmt(s.blocks)}</td>
++                    <td>{fmt(s.cache)}</td>
++                    <td>{s.ttft == null ? "—" : fmt(s.ttft) + " ms"}</td>
++                    <td>{outcome(s)}</td>
++                  </tr>
++                ))}
++              </tbody>
++            </table>
++          </div>
++        </>
++      )}
++    </>
++  );
++}
++export default function RolloverReport({ since }: { since: string }) {
++  const [samples, setSamples] = useState<Sample[]>([]);
++  const [config, setConfig] = useState<Settings>();
++  const [error, setError] = useState(false),
++    [busy, setBusy] = useState(false),
++    [failed, setFailed] = useState(false);
++  const [refresh, setRefresh] = useState(0);
++  const [auto, setAuto] = useState(true);
++  const [stamp, setStamp] = useState(0);
++  useEffect(() => {
++    setSamples([]);
++    setStamp(0);
++  }, [since]);
++  useEffect(() => {
++    const controller = new AbortController();
++    let fetching = false;
++    async function load() {
++      if (fetching) return;
++      fetching = true;
++      try {
++        const [r, c] = await Promise.all(
++          [
++            "/api/analytics/compression?view=rollover&since=" + since,
++            "/api/settings/compression",
++          ].map((url) => fetch(url, { signal: controller.signal, cache: "no-store" }))
++        );
++        if (!r.ok || !c.ok) throw Error();
++        const data = await r.json(),
++          settings = await c.json();
++        if (controller.signal.aborted) return;
++        setConfig(settings);
++        setSamples(data.samples ?? []);
++        setStamp(Date.now());
++        setError(false);
++      } catch {
++        if (!controller.signal.aborted) setError(true);
++      } finally {
++        fetching = false;
++      }
++    }
++    void load();
++    const id = auto
++      ? setInterval(() => {
++          if (!document.hidden) void load();
++        }, 10000)
++      : undefined;
++    return () => {
++      clearInterval(id);
++      controller.abort();
++    };
++  }, [since, refresh, auto]);
++  const cfg = config?.contextRollover;
++  async function save(form: HTMLFormElement) {
++    const values = new FormData(form);
++    setBusy(true);
++    setFailed(false);
++    try {
++      const r = await fetch("/api/settings/compression", {
++        method: "PUT",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({
++          contextRollover: {
++            ...cfg,
++            enabled: values.has("enabled"),
++            triggerPercent: Number(values.get("trigger")),
++            preserveRecentPercent: Number(values.get("keep")),
++            minRetainedMessages: Number(values.get("min")),
++          },
++        }),
++      });
++      if (!r.ok) throw Error();
++      setConfig(await r.json());
++      setRefresh((v) => v + 1);
++      form.closest("details")?.removeAttribute("open");
++    } catch {
++      setFailed(true);
++    } finally {
++      setBusy(false);
++    }
++  }
++  return (
++    <section className={styles.panel} aria-label="Context rollover">
++      <div className={styles.top}>
++        <h2>
++          Context rollover{" "}
++          <span className={styles.badge}>
++            {config
++              ? config.enabled
++                ? cfg?.enabled
++                  ? "Enabled"
++                  : "Off"
++                : "Compression off"
++              : "Connecting"}
++          </span>
++        </h2>
++        <div className={styles.controls}>
++          <label>
++            <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />{" "}
++            Live · 10s
++          </label>
++          <button onClick={() => setRefresh((n) => n + 1)}>Refresh</button>
++        </div>
++      </div>
++      {config && (
++        <details>
++          <summary>
++            Settings · Trigger {cfg?.triggerPercent ?? 90}% · Keep recent{" "}
++            {cfg?.preserveRecentPercent ?? 10}%
++          </summary>
++          <form
++            key={JSON.stringify(cfg)}
++            onSubmit={(e) => {
++              e.preventDefault();
++              void save(e.currentTarget);
++            }}
++          >
++            <label>
++              <input type="checkbox" name="enabled" defaultChecked={cfg?.enabled} /> Enable rollover
++            </label>
++            <label>
++              Trigger %
++              <input
++                type="number"
++                name="trigger"
++                min={1}
++                max={100}
++                defaultValue={cfg?.triggerPercent ?? 90}
++                required
++              />
++            </label>
++            <label>
++              Keep recent %
++              <input
++                type="number"
++                name="keep"
++                min={1}
++                max={90}
++                defaultValue={cfg?.preserveRecentPercent ?? 10}
++                required
++              />
++            </label>
++            <label>
++              Minimum messages
++              <input
++                type="number"
++                name="min"
++                min={1}
++                max={100}
++                defaultValue={cfg?.minRetainedMessages ?? 2}
++                required
++              />
++            </label>
++            <button disabled={busy}>{busy ? "Saving…" : "Apply settings"}</button>
++          </form>
++          {!config.enabled && (
++            <p>Global compression is disabled. Enable it in compression settings first.</p>
++          )}
++          {failed && <p role="alert">Settings could not be saved. Retry after signing in.</p>}
++        </details>
++      )}
++      {error && (
++        <p role="alert">Couldn’t refresh the report. Check your dashboard session and retry.</p>
++      )}
++      {stamp > 0 && (
++        <>
++          <ReportBody samples={samples} />
++          <span>
++            Updated {new Date(stamp).toLocaleTimeString()} · Latest 4,096 records retained locally
++          </span>
++        </>
++      )}
++    </section>
++  );
++}
+diff --git a/src/app/(dashboard)/dashboard/analytics/page.tsx b/src/app/(dashboard)/dashboard/analytics/page.tsx
+index e6ccc057..042c72d5 100644
+--- a/src/app/(dashboard)/dashboard/analytics/page.tsx
++++ b/src/app/(dashboard)/dashboard/analytics/page.tsx
+@@ -9,6 +9,7 @@ import Icon from "@/shared/components/Icon";
+ import { UsageAnalytics, CardSkeleton } from "@/shared/components";
+ import EvalsTab from "../usage/components/EvalsTab";
+ import CacheHealthTab from "./CacheHealthTab";
++import CompressionAnalyticsTab from "./CompressionAnalyticsTab";
+ import ComboHealthTab from "./ComboHealthTab";
+ import ProviderUtilizationTab from "./ProviderUtilizationTab";
+ import RouteExplainabilityTab from "./RouteExplainabilityTab";
+@@ -16,7 +17,14 @@ import SearchAnalyticsTab from "./SearchAnalyticsTab";
+ import DiversityScoreCard from "./components/DiversityScoreCard";
+ 
+ type AnalyticsTab =
+-  "overview" | "evals" | "search" | "utilization" | "combo-health" | "cache-health" | "route-trace";
++  | "overview"
++  | "evals"
++  | "search"
++  | "utilization"
++  | "combo-health"
++  | "cache-health"
++  | "compression"
++  | "route-trace";
+ 
+ const ANALYTICS_TABS: Array<{
+   id: AnalyticsTab;
+@@ -40,6 +48,12 @@ const ANALYTICS_TABS: Array<{
+     label: "Cache Health",
+     icon: "database",
+   },
++  {
++    id: "compression",
++    labelKey: "compressionAnalyticsTitle",
++    label: "Compression",
++    icon: "compress",
++  },
+   { id: "route-trace", labelKey: "routeTrace", label: "Route Trace", icon: "alt_route" },
+ ];
+ 
+@@ -58,7 +72,8 @@ function normalizeTab(tab: string | null): AnalyticsTab {
+     tab === "search" ||
+     tab === "utilization" ||
+     tab === "combo-health" ||
+-    tab === "cache-health"
++    tab === "cache-health" ||
++    tab === "compression"
+   ) {
+     return tab;
+   }
+@@ -116,6 +131,7 @@ function AnalyticsPageContent() {
+           {activeTab === "utilization" ? <ProviderUtilizationTab /> : null}
+           {activeTab === "combo-health" ? <ComboHealthTab /> : null}
+           {activeTab === "cache-health" ? <CacheHealthTab /> : null}
++          {activeTab === "compression" ? <CompressionAnalyticsTab /> : null}
+           {activeTab === "route-trace" ? (
+             <RouteExplainabilityTab initialRequestId={initialRequestId} />
+           ) : null}
+diff --git a/src/app/(dashboard)/dashboard/analytics/rollover.module.css b/src/app/(dashboard)/dashboard/analytics/rollover.module.css
+new file mode 100644
+index 00000000..34071db1
+--- /dev/null
++++ b/src/app/(dashboard)/dashboard/analytics/rollover.module.css
+@@ -0,0 +1,247 @@
++.panel {
++  display: grid;
++  gap: 18px;
++  min-width: 0;
++  grid-template-columns: minmax(0, 1fr);
++  padding: clamp(14px, 2.5vw, 26px);
++  border: 1px solid var(--color-border, #8894a438);
++  border-radius: 16px;
++  background: var(--color-bg-card, transparent);
++  font-variant-numeric: tabular-nums;
++  color: var(--color-text-main, inherit);
++  container-type: inline-size;
++}
++.top,
++.controls,
++.panel form,
++.panel label {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 10px;
++}
++.top {
++  justify-content: space-between;
++}
++.panel h2,
++.panel h3,
++.panel h4 {
++  font-weight: 650;
++  letter-spacing: -0.025em;
++  overflow-wrap: anywhere;
++}
++.panel h2 {
++  font-size: 20px;
++}
++.panel h3 {
++  font-size: 18px;
++}
++.panel h4 {
++  font-size: 15px;
++}
++.panel span,
++.panel small,
++.note,
++.panel summary,
++.panel label,
++.panel p {
++  font-size: 13px;
++  color: var(--color-text-muted, inherit);
++  line-height: 1.55;
++}
++.panel strong {
++  font-weight: 620;
++  font-size: clamp(20px, 3cqw, 28px);
++  display: block;
++  letter-spacing: -0.035em;
++  line-height: 1.4;
++}
++.right {
++  text-align: right;
++}
++.right strong span {
++  font-size: 18px;
++  font-weight: 450;
++}
++.panel .badge {
++  font-size: 12px;
++  letter-spacing: 0;
++  font-weight: 550;
++  vertical-align: middle;
++  margin-left: 6px;
++  background: #14b8a61a;
++  padding: 4px 9px;
++  border-radius: 16px;
++  color: inherit;
++}
++.panel summary,
++.panel button {
++  cursor: pointer;
++}
++.panel form {
++  margin-top: 14px;
++  align-items: end;
++  gap: 16px;
++}
++.panel form label:has(input[type="number"]) {
++  display: grid;
++  gap: 4px;
++}
++.panel button,
++.panel select,
++.panel input[type="number"] {
++  color: inherit;
++  background: transparent;
++  border: 1px solid #8894a464;
++  padding: 7px 12px;
++  border-radius: 8px;
++  font: inherit;
++  font-size: 13px;
++  max-width: 100%;
++}
++.panel select {
++  width: fit-content;
++  color-scheme: light dark;
++}
++.panel option {
++  background: Canvas;
++  color: CanvasText;
++}
++.panel input[type="number"] {
++  width: 104px;
++}
++.panel button:hover,
++.panel summary:hover,
++.panel tbody tr:hover {
++  background: #8598ae14;
++}
++.panel input[type="checkbox"] {
++  accent-color: #0d9488;
++}
++.track,
++.free {
++  background: #94a3b83d;
++}
++.track {
++  display: flex;
++  height: 30px;
++  border-radius: 8px;
++  position: relative;
++  margin: 20px 0 18px;
++  box-shadow: inset 0 0 0 1px #8192ab20;
++}
++.track div:first-child {
++  border-radius: 8px 0 0 8px;
++}
++.track div {
++  transition: width 0.35s ease;
++}
++.used {
++  background: #487ae5;
++}
++.saved {
++  background: repeating-linear-gradient(115deg, #0d9488 0 5px, #26b7a5 5px 8px);
++}
++.track i {
++  position: absolute;
++  top: -4px;
++  height: 38px;
++  width: 2px;
++  background: currentColor;
++  border-radius: 2px;
++}
++.grid,
++.results {
++  display: grid;
++  grid-template-columns: repeat(3, minmax(0, 1fr));
++  gap: 16px;
++}
++.grid > div,
++.results > div {
++  min-width: 0;
++  overflow-wrap: anywhere;
++}
++.panel small {
++  display: flex;
++  align-items: center;
++  gap: 7px;
++  font-weight: 550;
++}
++.grid b {
++  display: inline-block;
++  width: 12px;
++  height: 12px;
++  border-radius: 3px;
++  flex-shrink: 0;
++}
++.grid + .note {
++  margin-top: 14px;
++}
++.results {
++  padding: 18px 0;
++  border-top: 1px solid #8894a438;
++  border-bottom: 1px solid #8894a438;
++}
++.blank {
++  padding: 22px 18px;
++  background: #8598ae0c;
++  border: 1px dashed #8894a464;
++  border-radius: 12px;
++}
++.scroll {
++  overflow: auto;
++}
++.scroll table {
++  border-collapse: collapse;
++  font-size: 13px;
++  white-space: nowrap;
++  width: 100%;
++}
++.scroll td,
++.scroll th {
++  padding: 10px 12px;
++  text-align: right;
++  border-bottom: 1px solid #8894a438;
++}
++.scroll th {
++  font-size: 12px;
++  font-weight: 600;
++  background: #8598ae0d;
++}
++.scroll :is(th, td):is(:nth-child(1), :nth-child(2), :last-child) {
++  text-align: left;
++  max-width: 220px;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++@container (max-width:610px) {
++  .right {
++    text-align: left;
++  }
++  .grid,
++  .results {
++    grid-template-columns: 1fr;
++    gap: 10px;
++  }
++  .grid > div,
++  .results > div {
++    display: grid;
++    grid-template-columns: 1fr auto;
++    align-items: center;
++  }
++  .grid span,
++  .results span {
++    grid-column: 1/-1;
++  }
++  .panel strong {
++    font-size: 19px;
++  }
++  .panel h2 {
++    font-size: 18px;
++  }
++}
++@media (prefers-reduced-motion: reduce) {
++  .track div {
++    transition: none;
++  }
++}
+diff --git a/src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts b/src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts
+new file mode 100644
+index 00000000..ec3b3404
+--- /dev/null
++++ b/src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts
+@@ -0,0 +1,35 @@
++import type { Sample } from "@/lib/db/rolloverReport";
++export function contextBar(s: Sample) {
++  const limit = s.limit && s.limit > 0 ? s.limit : null;
++  // llama.cpp reports the complete evaluated prompt including template and tool overhead.
++  const measured = s.provider === "llama-cpp" && s.prompt != null && s.prompt > 0;
++  const used = measured ? s.prompt! : s.input;
++  const free = limit === null ? null : Math.max(0, limit - used);
++  const recovered = free === null ? 0 : Math.min(free, Math.max(0, s.reclaimed));
++  return {
++    free,
++    used,
++    measured,
++    recovered,
++    untouched: free === null ? 0 : free - recovered,
++    usedPct: limit ? Math.min(100, (used / limit) * 100) : null,
++    coveredPct: limit ? (recovered / limit) * 100 : 0,
++    triggerPct: limit && s.trigger > 0 ? Math.min(100, (s.trigger / limit) * 100) : null,
++  };
++}
++export function wins(samples: Sample[]) {
++  const eligible = samples.filter((s) => s.blocks > 0 && !s.followup);
++  const direct = eligible.filter((s) => s.outcome === "direct").length;
++  const fetches = eligible.filter((s) => s.outcome === "fetch").length;
++  const scored = direct + fetches;
++  const receipts = samples.filter((s) => s.cache != null);
++  return {
++    direct,
++    fetches,
++    scored,
++    unscored: eligible.length - scored,
++    rate: scored ? (100 * direct) / scored : null,
++    reported: receipts.length,
++    cache: receipts.reduce((t, s) => t + (s.cache ?? 0), 0),
++  };
++}
+diff --git a/src/app/api/analytics/compression/route.ts b/src/app/api/analytics/compression/route.ts
+index 7cf671e6..3a4c29d9 100644
+--- a/src/app/api/analytics/compression/route.ts
++++ b/src/app/api/analytics/compression/route.ts
+@@ -10,6 +10,7 @@ import { NextResponse } from "next/server";
+ import { z } from "zod";
+ export const dynamic = "force-dynamic";
+ import { getCompressionAnalyticsSummary } from "@/lib/db/compressionAnalytics";
++import { readRolloverReport } from "@/lib/db/rolloverReport";
+ import { getContextTokenBreakdown } from "@/lib/db/contextTokenAnalytics";
+ import { createErrorResponse } from "@/lib/api/errorResponse";
+ import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+@@ -35,6 +36,12 @@ export async function GET(req: Request) {
+     const sinceParam = url.searchParams.get("since") ?? "24h";
+     const validSince = ["24h", "7d", "30d", "all"].includes(sinceParam) ? sinceParam : "24h";
+ 
++    if (url.searchParams.get("view") === "rollover") {
++      return NextResponse.json(
++        { samples: readRolloverReport(validSince) },
++        { headers: { "Cache-Control": "private, no-store" } }
++      );
++    }
+     const summary = getCompressionAnalyticsSummary(validSince === "all" ? undefined : validSince);
+ 
+     return NextResponse.json(summary);
+diff --git a/src/lib/db/compression.ts b/src/lib/db/compression.ts
+index 6f4457ea..646ba1b9 100644
+--- a/src/lib/db/compression.ts
++++ b/src/lib/db/compression.ts
+@@ -885,6 +885,7 @@ export async function getCompressionSettings(): Promise<CompressionConfig> {
+         break;
+       case "sessionDedup":
+       case "ccr":
++      case "contextRollover":
+         applyDetailConfigUpdate(config, key, parsed);
+         break;
+       case "contextBudget":
+diff --git a/src/lib/db/compressionDetailNormalizers.ts b/src/lib/db/compressionDetailNormalizers.ts
+index df4eff44..82a7e4db 100644
+--- a/src/lib/db/compressionDetailNormalizers.ts
++++ b/src/lib/db/compressionDetailNormalizers.ts
+@@ -1,5 +1,6 @@
+ // Normalizers for the compression engine DETAIL settings sub-objects that persist to a
+-// single key_value row each (settings.sessionDedup / settings.ccr). Extracted out of
++// single key_value row each (settings.sessionDedup / settings.ccr / settings.contextRollover).
++// Extracted out of
+ // src/lib/db/compression.ts (frozen at cap by file-size-baseline.json — see
+ // scripts/check/check-file-size.mjs) rather than growing that file inline.
+ //
+@@ -9,9 +10,11 @@
+ // in compression.ts), extended to the two engines #8056 left uncovered.
+ import {
+   DEFAULT_CCR_CONFIG,
++  DEFAULT_CONTEXT_ROLLOVER_CONFIG,
+   DEFAULT_SESSION_DEDUP_CONFIG,
+   type CcrConfig,
+   type CompressionConfig,
++  type ContextRolloverConfig,
+   type SessionDedupConfig,
+ } from "@omniroute/open-sse/services/compression/types.ts";
+ 
+@@ -61,6 +64,37 @@ export function normalizeCcrConfig(value: unknown): CcrConfig {
+   };
+ }
+ 
++function normalizeKeyList(value: unknown): string[] {
++  if (!Array.isArray(value)) return [];
++  const keys = value
++    .filter((item): item is string => typeof item === "string")
++    .map((item) => item.trim())
++    .filter(Boolean);
++  return [...new Set(keys)];
++}
++
++/** Matches the append-preserving-ccr engine bounds (engines/appendPreservingCcr/index.ts). */
++export function normalizeContextRolloverConfig(value: unknown): ContextRolloverConfig {
++  const record = toRecord(value);
++  const d = DEFAULT_CONTEXT_ROLLOVER_CONFIG;
++  return {
++    ...d,
++    enabled: typeof record.enabled === "boolean" ? record.enabled : d.enabled,
++    triggerPercent: boundedInt(record.triggerPercent, d.triggerPercent, 1, 100),
++    preserveRecentPercent: boundedInt(record.preserveRecentPercent, d.preserveRecentPercent, 1, 90),
++    minArchiveChars: boundedInt(record.minArchiveChars, d.minArchiveChars, 1, 1_000_000),
++    minRetainedMessages: boundedInt(record.minRetainedMessages, d.minRetainedMessages, 1, 100),
++    maxArchiveSectionChars: boundedInt(
++      record.maxArchiveSectionChars,
++      d.maxArchiveSectionChars,
++      1_000,
++      1_000_000
++    ),
++    excludedModelKeys: normalizeKeyList(record.excludedModelKeys),
++    currentPromptPipeline: normalizeKeyList(record.currentPromptPipeline),
++  };
++}
++
+ /** Default sub-objects spread into getCompressionSettings' seed config. */
+ export function buildDetailConfigDefaults(): Pick<CompressionConfig, "sessionDedup" | "ccr"> {
+   return {
+@@ -69,12 +103,14 @@ export function buildDetailConfigDefaults(): Pick<CompressionConfig, "sessionDed
+   };
+ }
+ 
+-/** Applies a stored sessionDedup/ccr row onto config during getCompressionSettings' row scan. */
++/** Applies a stored detail row onto config during getCompressionSettings' row scan. */
+ export function applyDetailConfigUpdate(
+   config: CompressionConfig,
+-  key: "sessionDedup" | "ccr",
++  key: "sessionDedup" | "ccr" | "contextRollover",
+   parsed: unknown
+ ): void {
+   if (key === "sessionDedup") config.sessionDedup = normalizeSessionDedupConfig(parsed);
++  else if (key === "contextRollover")
++    config.contextRollover = normalizeContextRolloverConfig(parsed);
+   else config.ccr = normalizeCcrConfig(parsed);
+ }
+diff --git a/src/lib/db/rolloverReport.ts b/src/lib/db/rolloverReport.ts
+new file mode 100644
+index 00000000..ed66b4ee
+--- /dev/null
++++ b/src/lib/db/rolloverReport.ts
+@@ -0,0 +1,70 @@
++import { getDbInstance } from "./core";
++
++export type Decision = "direct" | "fetch" | "other" | "unknown" | "followup" | "failed";
++export type Snapshot = {
++  provider: string;
++  model: string;
++  limit: number | null;
++  input: number;
++  reclaimed: number;
++  blocks: number;
++  trigger: number;
++  reason: string;
++  compacted: boolean;
++  followup: boolean;
++};
++export type Result = {
++  outcome: Decision;
++  cache: number | null;
++  prompt: number | null;
++  ttft: number | null;
++};
++export type Sample = Snapshot & Result & { at: number };
++let ready: unknown;
++function store() {
++  const db = getDbInstance();
++  if (db !== ready) {
++    db.exec(`CREATE TABLE IF NOT EXISTS rollover_samples (
++   seq INTEGER PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, at INTEGER NOT NULL,
++   snapshot TEXT NOT NULL, result TEXT
++ )`);
++    ready = db;
++  }
++  return db;
++}
++// Keep only numeric measurements, model identifiers and classifications. No message bodies or hashes.
++export function beginSample(id: string, snapshot: Snapshot, at = Date.now()) {
++  const db = store();
++  db.prepare("INSERT OR REPLACE INTO rollover_samples (request_id,at,snapshot) VALUES (?,?,?)").run(
++    id,
++    at,
++    JSON.stringify(snapshot)
++  );
++  db.prepare(
++    "DELETE FROM rollover_samples WHERE seq <= (SELECT MAX(seq)-4096 FROM rollover_samples)"
++  ).run();
++}
++export function finishSample(id: string, result: Result) {
++  store()
++    .prepare("UPDATE rollover_samples SET result=? WHERE request_id=? AND result IS NULL")
++    .run(JSON.stringify(result), id);
++}
++export function readRolloverReport(range: string, now = Date.now()): Sample[] {
++  const days = range === "all" ? null : range === "30d" ? 30 : range === "7d" ? 7 : 1;
++  const rows = store()
++    .prepare(
++      "SELECT at,snapshot,result FROM rollover_samples WHERE at>=? ORDER BY seq DESC LIMIT 4096"
++    )
++    .all(days === null ? 0 : now - days * 86400000) as {
++    at: number;
++    snapshot: string;
++    result: string | null;
++  }[];
++  return rows.map((row) => ({
++    ...JSON.parse(row.snapshot),
++    at: row.at,
++    ...(row.result
++      ? JSON.parse(row.result)
++      : { outcome: "unknown", cache: null, prompt: null, ttft: null }),
++  }));
++}
+diff --git a/src/shared/validation/compressionConfigSchemas.ts b/src/shared/validation/compressionConfigSchemas.ts
+index 66f1761e..1a99fbc8 100644
+--- a/src/shared/validation/compressionConfigSchemas.ts
++++ b/src/shared/validation/compressionConfigSchemas.ts
+@@ -182,6 +182,19 @@ export const ccrConfigSchema = z
+   })
+   .strict();
+ 
++export const contextRolloverConfigSchema = z
++  .object({
++    enabled: z.boolean().optional(),
++    triggerPercent: z.number().int().min(1).max(100).optional(),
++    preserveRecentPercent: z.number().int().min(1).max(90).optional(),
++    minArchiveChars: z.number().int().min(1).max(1_000_000).optional(),
++    minRetainedMessages: z.number().int().min(1).max(100).optional(),
++    maxArchiveSectionChars: z.number().int().min(1_000).max(1_000_000).optional(),
++    excludedModelKeys: z.array(z.string().trim().min(1).max(200)).max(500).optional(),
++    currentPromptPipeline: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
++  })
++  .strict();
++
+ // Bounds of the lite engine's maxToolLength (validateLiteConfig in
+ // open-sse/services/compression/engines/cavemanAdapter.ts).
+ const liteMaxToolLengthSchema = z.number().int().min(256).max(1_000_000);
+@@ -411,6 +424,7 @@ export const compressionSettingsUpdateSchema = z
+     headroom: headroomConfigSchema.optional(),
+     sessionDedup: sessionDedupConfigSchema.optional(),
+     ccr: ccrConfigSchema.optional(),
++    contextRollover: contextRolloverConfigSchema.optional(),
+     contextBudget: contextBudgetConfigSchema.optional(),
+     contextEditing: contextEditingConfigSchema.optional(),
+     omniglyph: omniglyphConfigSchema.optional(),
+diff --git a/tests/unit/chatcore-context-rollover.test.ts b/tests/unit/chatcore-context-rollover.test.ts
+new file mode 100644
+index 00000000..cf2617a0
+--- /dev/null
++++ b/tests/unit/chatcore-context-rollover.test.ts
+@@ -0,0 +1,362 @@
++// Context rollover (append-preserving-ccr) through handleChatCore: with the feature on, old
++// history is archived into ordered CCR markers past the trigger, and a request whose retained
++// tail alone still exceeds the input budget is NOT left unhandled — the last-resort compaction
++// pass still runs, so the request succeeds instead of being rejected or sent oversized.
++import test from "node:test";
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++
++const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-context-rollover-"));
++process.env.DATA_DIR = TEST_DATA_DIR;
++
++const core = await import("../../src/lib/db/core.ts");
++const { updateCompressionSettings } = await import("../../src/lib/db/compression.ts");
++const { handleChatCore } = await import("../../open-sse/handlers/chatCore.ts");
++const { DEFAULT_CONTEXT_ROLLOVER_CONFIG } =
++  await import("../../open-sse/services/compression/types.ts");
++
++const TEST_PROVIDER = "test-rollover-prov";
++const TEST_MODEL = "test-rollover-model";
++const ENV_CONTEXT_LIMIT = "CONTEXT_LENGTH_TEST_ROLLOVER_PROV";
++
++const originalFetch = globalThis.fetch;
++const originalEnvContext = process.env[ENV_CONTEXT_LIMIT];
++let upstreamPayload: { messages?: Array<{ role?: string; content?: unknown }> } | null = null;
++
++let requestFetch = false;
++test.before(async () => {
++  core.resetDbInstance();
++  globalThis.fetch = async (url: RequestInfo | URL, init: RequestInit = {}) => {
++    if (String(url instanceof Request ? url.url : url).includes("/__omniroute_event")) {
++      return new Response(null, { status: 204 });
++    }
++    upstreamPayload = init.body ? JSON.parse(String(init.body)) : null;
++    const hash = JSON.stringify(upstreamPayload).match(/retrieve hash=([0-9a-f]{24})/)?.[1];
++    const tool = {
++      id: "read_1",
++      type: "function",
++      function: { name: RETRIEVE_TOOL.function.name, arguments: JSON.stringify({ hash }) },
++    };
++    if ((upstreamPayload as { stream?: boolean })?.stream) {
++      const chunks = [
++        {
++          choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }],
++        },
++        {
++          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
++          usage: { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
++        },
++      ];
++      return new Response(
++        chunks
++          .map(
++            (c) =>
++              "data: " +
++              JSON.stringify({
++                id: "chatcmpl-test",
++                object: "chat.completion.chunk",
++                model: TEST_MODEL,
++                ...c,
++              }) +
++              "\n\n"
++          )
++          .join("") + "data: [DONE]\n\n",
++        { status: 200, headers: { "content-type": "text/event-stream" } }
++      );
++    }
++    return new Response(
++      JSON.stringify({
++        id: "chatcmpl-rollover",
++        object: "chat.completion",
++        created: Date.now(),
++        model: TEST_MODEL,
++        choices: [
++          requestFetch
++            ? {
++                index: 0,
++                message: { role: "assistant", content: null, tool_calls: [tool] },
++                finish_reason: "tool_calls",
++              }
++            : { index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" },
++        ],
++        usage: { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
++      }),
++      { status: 200, headers: { "content-type": "application/json" } }
++    );
++  };
++});
++
++test.after(async () => {
++  globalThis.fetch = originalFetch;
++  if (originalEnvContext === undefined) delete process.env[ENV_CONTEXT_LIMIT];
++  else process.env[ENV_CONTEXT_LIMIT] = originalEnvContext;
++  await new Promise((r) => setTimeout(r, 200));
++  (await import("../../open-sse/mcp-server/audit.ts")).closeAuditDb();
++  core.resetDbInstance();
++  fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
++});
++
++function buildHistory(turns: number) {
++  const messages: Array<{ role: string; content: string }> = [];
++  for (let i = 0; i < turns; i++) {
++    messages.push({ role: "user", content: `Turn ${i} user request: ` + "word ".repeat(250) });
++    messages.push({
++      role: "assistant",
++      content: `Turn ${i} assistant reply: ` + "answer ".repeat(250),
++    });
++  }
++  messages.push({ role: "user", content: "What did we decide in turn 0?" });
++  return messages;
++}
++
++// Archived turns are only recoverable through omniroute_ccr_retrieve, so the rollover only
++// takes over for callers that advertise it (the OmniRoute MCP tool).
++const RETRIEVE_TOOL = { type: "function", function: { name: "omniroute_ccr_retrieve" } };
++
++function run(
++  messages: Array<{ role: string; content: string }>,
++  {
++    withRetrieveTool = true,
++    compressionHeader,
++    stream = false,
++  }: { stream?: boolean; withRetrieveTool?: boolean; compressionHeader?: string } = {}
++) {
++  const headers = new Headers({ accept: "application/json" });
++  if (compressionHeader !== undefined) headers.set("x-omniroute-compression", compressionHeader);
++  const body = {
++    model: TEST_MODEL,
++    messages,
++    stream,
++    ...(withRetrieveTool ? { tools: [RETRIEVE_TOOL] } : {}),
++  };
++  return handleChatCore({
++    body,
++    modelInfo: { provider: TEST_PROVIDER, model: TEST_MODEL, extendedContext: false },
++    credentials: {
++      apiKey: "sk-test",
++      providerSpecificData: { baseUrl: "https://test-rollover.example.test" },
++    },
++    clientRawRequest: {
++      endpoint: "/v1/chat/completions",
++      body,
++      headers,
++    },
++    apiKeyInfo: { id: "rollover-test" },
++    userAgent: "unit-test",
++    isCombo: false,
++    log: { debug() {}, info() {}, warn() {}, error() {} },
++  });
++}
++
++function upstreamText() {
++  return JSON.stringify(upstreamPayload?.messages ?? []);
++}
++
++test("past the trigger, old history is archived into ordered CCR markers upstream", async () => {
++  process.env[ENV_CONTEXT_LIMIT] = "10000";
++  await updateCompressionSettings({
++    enabled: true,
++    defaultMode: "off",
++    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
++  });
++  upstreamPayload = null;
++  const messages = buildHistory(15);
++
++  const result = await run(messages);
++
++  assert.equal(result.success, true, String((result as { error?: string }).error));
++  assert.ok(upstreamPayload, "expected an upstream dispatch");
++  assert.match(upstreamText(), /\[CCR retrieve hash=[0-9a-f]{24} chars=\d+\]/);
++  assert.match(upstreamText(), /\[CCR context rollover\]/);
++  assert.equal(
++    upstreamPayload.messages?.at(-1)?.content,
++    "What did we decide in turn 0?",
++    "the newest prompt stays direct"
++  );
++});
++
++test("a request whose retained tail exceeds the window is still compacted, not rejected", async () => {
++  process.env[ENV_CONTEXT_LIMIT] = "4000";
++  // minRetainedMessages=100 keeps every message direct, so the rollover cannot archive
++  // anything and the body stays above the 4000-token window.
++  await updateCompressionSettings({
++    enabled: true,
++    defaultMode: "off",
++    contextRollover: {
++      ...DEFAULT_CONTEXT_ROLLOVER_CONFIG,
++      enabled: true,
++      minRetainedMessages: 100,
++    },
++  });
++  upstreamPayload = null;
++  const messages = buildHistory(10);
++
++  const result = await run(messages);
++
++  assert.equal(
++    result.success,
++    true,
++    `expected last-resort compaction to rescue the request, got: ${
++      (result as { error?: string }).error
++    }`
++  );
++  assert.ok(upstreamPayload, "expected an upstream dispatch");
++  assert.ok(
++    (upstreamPayload.messages?.length ?? 0) < messages.length,
++    "the oversized history must be compacted before dispatch"
++  );
++});
++
++test("an excluded model keeps the normal pipeline (no CCR archive markers)", async () => {
++  process.env[ENV_CONTEXT_LIMIT] = "10000";
++  await updateCompressionSettings({
++    enabled: true,
++    defaultMode: "off",
++    contextRollover: {
++      ...DEFAULT_CONTEXT_ROLLOVER_CONFIG,
++      enabled: true,
++      excludedModelKeys: [`${TEST_PROVIDER}/${TEST_MODEL}`],
++    },
++  });
++  upstreamPayload = null;
++
++  const result = await run(buildHistory(15));
++
++  assert.equal(result.success, true, String((result as { error?: string }).error));
++  assert.doesNotMatch(upstreamText(), /\[CCR context rollover\]/);
++});
++
++test("a caller without the CCR retrieve tool keeps the normal pipeline", async () => {
++  process.env[ENV_CONTEXT_LIMIT] = "10000";
++  await updateCompressionSettings({
++    enabled: true,
++    defaultMode: "off",
++    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
++  });
++  upstreamPayload = null;
++
++  const result = await run(buildHistory(15), { withRetrieveTool: false });
++
++  assert.equal(result.success, true, String((result as { error?: string }).error));
++  assert.doesNotMatch(upstreamText(), /\[CCR context rollover\]/);
++});
++
++test("the request compression opt-out prevents context rollover", async () => {
++  process.env[ENV_CONTEXT_LIMIT] = "10000";
++  await updateCompressionSettings({
++    enabled: true,
++    defaultMode: "off",
++    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
++  });
++  upstreamPayload = null;
++  const messages = buildHistory(15);
++
++  const result = await run(messages, { compressionHeader: "off" });
++
++  assert.equal(result.success, true, String((result as { error?: string }).error));
++  assert.ok(upstreamPayload, "expected an upstream dispatch");
++  assert.doesNotMatch(upstreamText(), /\[CCR (?:context rollover|retrieve hash=)/);
++  assert.equal(upstreamPayload.messages?.at(-1)?.content, messages.at(-1)?.content);
++});
++
++test("global compression off leaves the history intact even with rollover configured", async () => {
++  process.env[ENV_CONTEXT_LIMIT] = "30000";
++  await updateCompressionSettings({
++    enabled: false,
++    defaultMode: "off",
++    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 10 },
++  });
++  upstreamPayload = null;
++  const messages = buildHistory(15);
++  const result = await run(messages);
++  assert.equal(result.success, true);
++  assert.ok(upstreamPayload, "expected an upstream dispatch");
++  assert.doesNotMatch(upstreamText(), /\[CCR (?:context rollover|retrieve hash=)/);
++  assert.equal(upstreamPayload.messages?.length, messages.length);
++});
++
++test("one receipt target covers archiving and prompt cleanup, using the advertised tool name", async () => {
++  process.env[ENV_CONTEXT_LIMIT] = "10000";
++  await updateCompressionSettings({
++    enabled: true,
++    defaultMode: "off",
++    contextRollover: {
++      ...DEFAULT_CONTEXT_ROLLOVER_CONFIG,
++      enabled: true,
++      currentPromptPipeline: ["lite"],
++    },
++  });
++  const db = core.getDbInstance();
++  const count = () =>
++    (
++      db
++        .prepare("SELECT count(*) AS n FROM compression_analytics WHERE mode='context-rollover'")
++        .get() as { n: number }
++    ).n;
++  const before = count();
++  const messages = buildHistory(15);
++  messages.at(-1)!.content = "question  \n\n\nanswer";
++  const original = RETRIEVE_TOOL.function.name;
++  try {
++    RETRIEVE_TOOL.function.name = "omni_tools__omniroute_ccr_retrieve";
++    assert.equal((await run(messages)).success, true);
++    assert.match(upstreamText(), /actual omni_tools__omniroute_ccr_retrieve tool call/);
++    assert.equal(count() - before, 1);
++    const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
++    const [sample] = readRolloverReport("24h");
++    assert.equal(sample.outcome, "direct");
++    assert.ok(sample.blocks > 0 && sample.reclaimed > 0);
++    assert.equal(sample.limit, 10000);
++    assert.equal(sample.trigger, 9000);
++    assert.ok(!JSON.stringify(sample).includes("question"));
++    assert.equal(upstreamPayload?.messages?.at(-1)?.content, "question\n\nanswer");
++  } finally {
++    RETRIEVE_TOOL.function.name = original;
++  }
++});
++
++test("a provider fetch request is scored separately and MCP recovers the original exchange", async () => {
++  process.env[ENV_CONTEXT_LIMIT] = "10000";
++  await updateCompressionSettings({
++    enabled: true,
++    defaultMode: "off",
++    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
++  });
++  requestFetch = true;
++  const messages = buildHistory(15);
++  try {
++    const result = await run(messages);
++    assert.equal(result.success, true);
++    const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
++    assert.equal(readRolloverReport("24h")[0].outcome, "fetch");
++    const hash = upstreamText().match(/retrieve hash=([0-9a-f]{24})/)?.[1];
++    assert.ok(hash);
++    const { handleCcrRetrieveTool } =
++      await import("../../open-sse/mcp-server/tools/compressionTools.ts");
++    const value = await handleCcrRetrieveTool(
++      { hash, mode: "full" },
++      { authInfo: { clientId: "rollover-test", scopes: ["read:compression"] } }
++    );
++    assert.ok("content" in value && String(value.content).includes(messages[0].content));
++  } finally {
++    requestFetch = false;
++  }
++});
++test("streamed direct answer is a win without a cache receipt", async () => {
++  process.env[ENV_CONTEXT_LIMIT] = "10000";
++  await updateCompressionSettings({
++    enabled: true,
++    defaultMode: "off",
++    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
++  });
++  const result = await run(buildHistory(15), { stream: true });
++  assert.equal(result.success, true);
++  const text = await result.response.text();
++  assert.ok(text.includes("ok"));
++  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
++  const samples = readRolloverReport("24h");
++  assert.equal(samples[0].outcome, "direct");
++  assert.ok(samples[0].blocks > 0);
++});
+diff --git a/tests/unit/chatcore-memory-skills-injection.test.ts b/tests/unit/chatcore-memory-skills-injection.test.ts
+index 0d48462c..8a6dcc97 100644
+--- a/tests/unit/chatcore-memory-skills-injection.test.ts
++++ b/tests/unit/chatcore-memory-skills-injection.test.ts
+@@ -25,7 +25,9 @@ function resetSkillsRegistry() {
+   skillRegistry.invalidateCache();
+ }
+ 
+-test.after(() => {
++test.after(async () => {
++  // Let scheduled vector upserts check their rows before removing the isolated database.
++  await new Promise<void>(resolve => setImmediate(resolve));
+   resetSkillsRegistry();
+   core.resetDbInstance();
+   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+@@ -669,3 +671,57 @@ test("injectMemoryAndSkills injects Responses-shaped tools into a Responses body
+   resetSkillsRegistry();
+   invalidateMemorySettingsCache();
+ });
++
++test("llama.cpp keeps replayed history ahead of per-turn memory without cache markers", async () => {
++  const { updateSettings } = await import("../../src/lib/db/settings.ts");
++  const { invalidateMemorySettingsCache } = await import("../../src/lib/memory/settings.ts");
++  const { createMemory } = await import("../../src/lib/memory/store.ts");
++
++  await updateSettings({ memoryEnabled: true, memoryStrategy: "recent", skillsEnabled: false });
++  invalidateMemorySettingsCache();
++
++  const owner = "llama-cache-safe-owner";
++  const history = [
++    { role: "system", content: "Stable instructions" },
++    { role: "user", content: "An earlier question" },
++    { role: "assistant", content: "An earlier reply" },
++  ];
++  const model = "Qwen4-35B-A3B-Q5_K_M";
++
++  try {
++    for (const word of ["cobalt", "amber"]) {
++      await createMemory({
++        apiKeyId: owner,
++        sessionId: null,
++        key: "current-project",
++        type: "factual",
++        content: `The ${word} project`,
++        metadata: {},
++        expiresAt: null,
++      });
++
++      const current = { role: "user", content: word };
++      const body = { model, stream: true, messages: [...history, current] };
++      const result = await injectMemoryAndSkills({
++        body,
++        memoryOwnerId: owner,
++        provider: "llama-cpp",
++        effectiveModel: model,
++        sourceFormat: FORMATS.OPENAI,
++        targetFormat: FORMATS.OPENAI,
++        backgroundReason: null,
++        log: null,
++      });
++
++      assert.deepEqual(result.body.messages, [
++        ...history,
++        { role: "system", content: `Memory context:\nKey: current-project\nValue: The ${word} project` },
++        current,
++      ]);
++      assert.deepEqual(body.messages, [...history, current]);
++    }
++  } finally {
++    await updateSettings({ memoryEnabled: false, memoryStrategy: "hybrid", skillsEnabled: true });
++    invalidateMemorySettingsCache();
++  }
++});
+diff --git a/tests/unit/compression/appendPreservingCcr.test.ts b/tests/unit/compression/appendPreservingCcr.test.ts
+new file mode 100644
+index 00000000..f35a3b30
+--- /dev/null
++++ b/tests/unit/compression/appendPreservingCcr.test.ts
+@@ -0,0 +1,461 @@
++import { beforeEach, describe, it } from "node:test";
++import assert from "node:assert/strict";
++
++import {
++  appendPreservingCcrEngine,
++  resetCcrStore,
++  retrieveBlock,
++} from "../../../open-sse/services/compression/engines/appendPreservingCcr/index.ts";
++
++const OLD_CONVERSATION = "old conversation ".repeat(80);
++
++function restoreArchiveSections(messages: Array<{ content: string }>, principalId: string): string {
++  return messages
++    .filter((message) => message.content.startsWith("[CCR retrieve hash="))
++    .map((message) => message.content.match(/hash=([0-9a-f]{24})/)?.[1])
++    .map((hash) => retrieveBlock(hash!, principalId))
++    .map((block) => {
++      try {
++        const parsed = JSON.parse(block) as { messages?: Array<{ content?: unknown }> };
++        return Array.isArray(parsed.messages)
++          ? parsed.messages.map((message) => String(message.content ?? "")).join("")
++          : block;
++      } catch {
++        return block;
++      }
++    })
++    .join("");
++}
++
++describe("append-preserving CCR engine", () => {
++  beforeEach(() => resetCcrStore());
++
++  it("archives old system and tool blocks separately while keeping the live tail verbatim", () => {
++    const body = {
++      messages: [
++        { role: "system", content: "Keep this system instruction unchanged." },
++        { role: "user", content: OLD_CONVERSATION },
++        { role: "assistant", content: "Earlier response" },
++        { role: "tool", tool_call_id: "call_1", content: "tool result must remain direct" },
++        { role: "user", content: "This is the current live request." },
++      ],
++    };
++
++    const result = appendPreservingCcrEngine.apply(body, {
++      principalId: "test-principal",
++      modelContextLimit: 100,
++      stepConfig: { preserveRecentPercent: 1, minRetainedMessages: 1, minArchiveChars: 1 },
++    });
++
++    assert.equal(result.compressed, true);
++    const messages = result.body.messages as Array<{ role: string; content: string }>;
++    assert.ok(
++      messages.some((message) => message.content.includes("Preview: system: Keep this system"))
++    );
++    assert.ok(messages.some((message) => message.content.includes("Preview: tool: tool result")));
++    assert.equal(messages.at(-1)?.content, "This is the current live request.");
++
++    const archive = messages.find((message) => {
++      const hash = message.content.match(/hash=([0-9a-f]{24})/)?.[1];
++      return (
++        hash && retrieveBlock(hash, "test-principal") === `${OLD_CONVERSATION}\n\nEarlier response`
++      );
++    });
++    assert.ok(archive, "the old eligible history should become one archive marker");
++    const hash = archive.content.match(/hash=([0-9a-f]{24})/)?.[1];
++    assert.ok(hash);
++    assert.equal(retrieveBlock(hash, "test-principal"), `${OLD_CONVERSATION}\n\nEarlier response`);
++    assert.ok(
++      messages.some((message) => message.content.includes("[CCR context rollover]")),
++      "rollover adds the CCR handling instruction to the prompt"
++    );
++    const instruction = messages.find((message) =>
++      message.content.includes("[CCR context rollover]")
++    )?.content;
++    assert.ok(instruction);
++    assert.match(instruction, /preview and hash are only an index/i);
++    assert.match(instruction, /make an actual omniroute_ccr_retrieve tool call/i);
++    assert.match(instruction, /proposing a tool call is not retrieval/i);
++    assert.match(instruction, /do not answer.*from a preview, hash, or marker/i);
++    assert.match(instruction, /After the tool returns, inspect its result/i);
++    assert.match(instruction, /only metadata\/a preview/i);
++    assert.match(instruction, /exact names, numbers, or phrases/i);
++    assert.match(instruction, /rather than guessing/i);
++  });
++
++  it("preserves existing archive markers in chronological order", () => {
++    const existingArchive = "[CCR retrieve hash=111111111111111111111111 chars=900]";
++    const body = {
++      messages: [
++        { role: "system", content: "System" },
++        { role: "assistant", content: existingArchive },
++        { role: "user", content: OLD_CONVERSATION },
++        { role: "assistant", content: "Recent answer" },
++        { role: "user", content: "Current request" },
++      ],
++      tools: [{ type: "function", function: { name: "omniroute_ccr_retrieve" } }],
++    };
++
++    const result = appendPreservingCcrEngine.apply(body, {
++      principalId: "test-principal",
++      modelContextLimit: 100,
++      stepConfig: { preserveRecentPercent: 1, minRetainedMessages: 1 },
++    });
++
++    const messages = result.body.messages as Array<{ content: string }>;
++    const existingArchiveIndex = messages.findIndex(
++      (message) => message.content === existingArchive
++    );
++    const newArchiveIndex = messages.findIndex(
++      (message) =>
++        message.content.startsWith("[CCR retrieve hash=") && message.content !== existingArchive
++    );
++    assert.ok(existingArchiveIndex >= 0);
++    assert.ok(newArchiveIndex > existingArchiveIndex);
++    assert.equal(messages.at(-1)?.content, "Current request");
++  });
++
++  it("archives each complete old user-assistant exchange as its own ordered tag", () => {
++    const firstUser = "first user exchange ".repeat(80);
++    const firstAssistant = "first assistant exchange ".repeat(80);
++    const secondUser = "second user exchange ".repeat(80);
++    const secondAssistant = "second assistant exchange ".repeat(80);
++    const result = appendPreservingCcrEngine.apply(
++      {
++        messages: [
++          { role: "user", content: firstUser },
++          { role: "assistant", content: firstAssistant },
++          { role: "user", content: secondUser },
++          { role: "assistant", content: secondAssistant },
++          { role: "user", content: "Current request stays direct" },
++        ],
++      },
++      {
++        principalId: "pair-principal",
++        modelContextLimit: 100,
++        stepConfig: { preserveRecentPercent: 1, minRetainedMessages: 1 },
++      }
++    );
++
++    assert.equal(result.compressed, true);
++    const messages = result.body.messages as Array<{ content: string }>;
++    const markers = messages.filter((message) => message.content.startsWith("[CCR retrieve hash="));
++    assert.equal(markers.length, 2);
++    const hashes = markers.map((marker) => marker.content.match(/hash=([0-9a-f]{24})/)?.[1]);
++    assert.equal(retrieveBlock(hashes[0]!, "pair-principal"), `${firstUser}\n\n${firstAssistant}`);
++    assert.equal(
++      retrieveBlock(hashes[1]!, "pair-principal"),
++      `${secondUser}\n\n${secondAssistant}`
++    );
++    assert.equal(messages.at(-1)?.content, "Current request stays direct");
++  });
++
++  it("splits at system and tool interactions while preserving every block in chronological order", () => {
++    const systemText = "System policy block ".repeat(50);
++    const userText = "Earlier user exchange ".repeat(40);
++    const assistantText = "Earlier assistant response ".repeat(40);
++    const toolOutput = "Tool output with recoverable state ".repeat(40);
++    const body = {
++      messages: [
++        { role: "system", content: systemText },
++        { role: "user", content: userText },
++        { role: "assistant", content: assistantText },
++        {
++          role: "assistant",
++          content: "",
++          tool_calls: [
++            {
++              id: "call_weather",
++              type: "function",
++              function: { name: "get_weather", arguments: "{}" },
++            },
++          ],
++        },
++        { role: "tool", tool_call_id: "call_weather", content: toolOutput },
++        { role: "user", content: "Current question stays direct" },
++      ],
++    };
++    const result = appendPreservingCcrEngine.apply(body, {
++      principalId: "special-block-principal",
++      modelContextLimit: 100,
++      stepConfig: { preserveRecentPercent: 1, minRetainedMessages: 1, minArchiveChars: 1 },
++    });
++
++    assert.equal(result.compressed, true);
++    const messages = result.body.messages as Array<{ role: string; content: string }>;
++    const markers = messages.filter((message) => message.content.startsWith("[CCR retrieve hash="));
++    assert.equal(markers.length, 3, "system, exchange, and tool interaction each get one tag");
++    assert.match(markers[0].content, /Preview: system: System policy block/);
++    assert.match(markers[1].content, /Preview: Earlier user exchange/);
++    assert.match(markers[2].content, /Preview: assistant\(get_weather\): \| tool: Tool output/);
++
++    const toolMarker = markers[2];
++    const toolHash = toolMarker.content.match(/hash=([0-9a-f]{24})/)?.[1];
++    assert.ok(toolHash);
++    const archivedToolBlock = JSON.parse(retrieveBlock(toolHash, "special-block-principal")) as {
++      messages: Array<{
++        role: string;
++        tool_call_id?: string;
++        tool_calls?: unknown[];
++        content: string;
++      }>;
++    };
++    assert.deepEqual(
++      archivedToolBlock.messages.map((message) => message.role),
++      ["assistant", "tool"]
++    );
++    assert.equal(archivedToolBlock.messages[1].tool_call_id, "call_weather");
++    assert.equal(messages.at(-1)?.content, "Current question stays direct");
++  });
++
++  it("keeps legacy function_call and function-result messages in one retrievable block", () => {
++    const functionResult = "Legacy function output ".repeat(40);
++    const result = appendPreservingCcrEngine.apply(
++      {
++        messages: [
++          {
++            role: "assistant",
++            content: null,
++            function_call: { name: "lookup_record", arguments: "{}" },
++          },
++          { role: "function", name: "lookup_record", content: functionResult },
++          { role: "user", content: "Current turn" },
++        ],
++      },
++      {
++        principalId: "legacy-tool-principal",
++        modelContextLimit: 100,
++        stepConfig: { minArchiveChars: 1, minRetainedMessages: 1, preserveRecentPercent: 1 },
++      }
++    );
++
++    assert.equal(result.compressed, true);
++    const messages = result.body.messages as Array<{ content: string }>;
++    const marker = messages.find((message) => message.content.startsWith("[CCR retrieve hash="));
++    assert.ok(marker);
++    assert.match(
++      marker.content,
++      /Preview: assistant\(lookup_record\): \| function: Legacy function output/
++    );
++    const hash = marker.content.match(/hash=([0-9a-f]{24})/)?.[1];
++    assert.ok(hash);
++    const stored = JSON.parse(retrieveBlock(hash, "legacy-tool-principal")) as {
++      messages: Array<{ role: string; function_call?: { name: string }; name?: string }>;
++    };
++    assert.deepEqual(
++      stored.messages.map((message) => message.role),
++      ["assistant", "function"]
++    );
++    assert.equal(stored.messages[0].function_call?.name, "lookup_record");
++    assert.equal(stored.messages[1].name, "lookup_record");
++  });
++
++  it("splits one oversized exchange into ordered, previewed retrieval sections", () => {
++    const oversizedUser = "alpha context ".repeat(900);
++    const oversizedAssistant = "beta response ".repeat(900);
++    const result = appendPreservingCcrEngine.apply(
++      {
++        messages: [
++          { role: "user", content: oversizedUser },
++          { role: "assistant", content: oversizedAssistant },
++          { role: "system", content: "Current direct state" },
++          { role: "user", content: "Current request stays direct" },
++        ],
++      },
++      {
++        principalId: "section-principal",
++        modelContextLimit: 100,
++        stepConfig: {
++          preserveRecentPercent: 1,
++          minRetainedMessages: 1,
++          maxArchiveSectionChars: 4_000,
++        },
++      }
++    );
++
++    const messages = result.body.messages as Array<{ content: string }>;
++    const markers = messages.filter((message) => message.content.startsWith("[CCR retrieve hash="));
++    assert.ok(markers.length > 2, "oversized exchange must become several independent sections");
++    assert.ok(markers.every((marker, index) => marker.content.includes(`Section ${index + 1}/`)));
++    const restored = markers
++      .map((marker) => marker.content.match(/hash=([0-9a-f]{24})/)?.[1])
++      .map((hash) => retrieveBlock(hash!, "section-principal"))
++      .join("");
++    assert.equal(restored, `${oversizedUser}\n\n${oversizedAssistant}`);
++    assert.equal(messages.at(-1)?.content, "Current request stays direct");
++  });
++
++  it("waits for the configured context threshold before creating an archive", () => {
++    const body = {
++      messages: [
++        { role: "user", content: OLD_CONVERSATION },
++        { role: "assistant", content: "Earlier response" },
++        { role: "user", content: "Current request" },
++      ],
++    };
++
++    const underThreshold = appendPreservingCcrEngine.apply(body, { modelContextLimit: 10_000 });
++    assert.equal(underThreshold.compressed, false);
++
++    const atThreshold = appendPreservingCcrEngine.apply(body, {
++      modelContextLimit: 100,
++      stepConfig: { preserveRecentPercent: 1, minRetainedMessages: 1 },
++    });
++    assert.equal(atThreshold.compressed, true);
++    const messages = atThreshold.body.messages as Array<{ content: string }>;
++    assert.equal(messages.at(-1)?.content, "Current request");
++    assert.ok(messages.some((message) => message.content.startsWith("[CCR retrieve hash=")));
++  });
++
++  it("runs rollover without requiring a per-request advertised CCR tool", () => {
++    const body = {
++      messages: [
++        { role: "user", content: OLD_CONVERSATION },
++        { role: "assistant", content: "Earlier response" },
++        { role: "user", content: "Current request" },
++      ],
++    };
++
++    const result = appendPreservingCcrEngine.apply(body, {
++      modelContextLimit: 100,
++      stepConfig: { preserveRecentPercent: 1, minRetainedMessages: 1 },
++    });
++    assert.equal(result.compressed, true);
++    const messages = result.body.messages as Array<{ content: string }>;
++    assert.ok(messages.some((message) => message.content.startsWith("[CCR retrieve hash=")));
++    assert.ok(messages.some((message) => message.content.includes("[CCR context rollover]")));
++  });
++
++  it("honors the archive-size and direct-tail configuration", () => {
++    const body = {
++      messages: [
++        { role: "user", content: OLD_CONVERSATION },
++        { role: "assistant", content: "Older answer" },
++        { role: "user", content: "Recent question" },
++        { role: "assistant", content: "Recent answer" },
++        { role: "user", content: "Current request" },
++      ],
++    };
++
++    const tooSmall = appendPreservingCcrEngine.apply(body, {
++      modelContextLimit: 100,
++      stepConfig: { minArchiveChars: 10_000 },
++    });
++    assert.equal(tooSmall.compressed, false);
++
++    const result = appendPreservingCcrEngine.apply(body, {
++      modelContextLimit: 100,
++      stepConfig: { minArchiveChars: 1, preserveRecentPercent: 1, minRetainedMessages: 3 },
++    });
++    assert.equal(result.compressed, true);
++    const messages = result.body.messages as Array<{ content: string }>;
++    assert.equal(messages.at(-3)?.content, "Recent question");
++    assert.equal(messages.at(-2)?.content, "Recent answer");
++    assert.equal(messages.at(-1)?.content, "Current request");
++  });
++
++  it("archives a 64k conversation only after it crosses 90%, preserving retrieval order", () => {
++    // The token estimator is deliberately approximate, so use character payloads
++    // comfortably either side of the 57,600-token threshold: about 45k tokens,
++    // followed by roughly 14k more. This mirrors a real request history replay.
++    const initialDump = "a".repeat(180_000);
++    const continuationDump = "b".repeat(56_000);
++    const toolState = "Tool state is archivable and remains in order. ".repeat(40);
++    const baseBody = {
++      messages: [
++        { role: "system", content: "Stable system prefix" },
++        { role: "user", content: initialDump },
++        { role: "assistant", content: "Acknowledged the initial dump." },
++        { role: "tool", tool_call_id: "keep_direct", content: toolState },
++      ],
++    };
++
++    const beforeThreshold = appendPreservingCcrEngine.apply(baseBody, {
++      principalId: "64k-principal",
++      modelContextLimit: 64_000,
++    });
++    assert.equal(beforeThreshold.compressed, false, "45k history must remain byte-stable");
++
++    const afterThreshold = appendPreservingCcrEngine.apply(
++      {
++        ...baseBody,
++        messages: [...baseBody.messages, { role: "user", content: continuationDump }],
++      },
++      {
++        principalId: "64k-principal",
++        modelContextLimit: 64_000,
++        stepConfig: { minArchiveChars: 1, minRetainedMessages: 1 },
++      }
++    );
++    assert.equal(afterThreshold.compressed, true, "the added ~14k must trigger archival");
++
++    const messages = afterThreshold.body.messages as Array<{ role: string; content: string }>;
++    const archiveIndex = messages.findIndex((message) =>
++      message.content.startsWith("[CCR retrieve hash=")
++    );
++    assert.ok(archiveIndex >= 0, "the replacement must be a syntactically valid CCR tag");
++    const restored = restoreArchiveSections(messages, "64k-principal");
++    assert.ok(restored.startsWith("Stable system prefix"));
++    assert.ok(restored.includes(`${initialDump}\n\nAcknowledged the initial dump.`));
++    assert.ok(
++      restored.endsWith(toolState),
++      "the later tool block must follow the earlier exchange"
++    );
++
++    const toolIndex = messages.findIndex((message) =>
++      message.content.includes("Preview: tool: Tool state is archivable")
++    );
++    const continuationIndex = messages.findIndex((message) => message.content === continuationDump);
++    assert.ok(toolIndex > archiveIndex, "special tool block retains its chronological position");
++    assert.ok(continuationIndex > toolIndex, "fresh conversation remains at the live tail");
++    assert.ok(messages[toolIndex].content.startsWith("[CCR retrieve hash="));
++    assert.equal(messages[continuationIndex].content, continuationDump);
++  });
++
++  it("archives a 131k MiniCPM-sized context only after it crosses its 90% threshold", () => {
++    // MiniCPM5's configured window is 131,072 tokens. Keep the initial history
++    // below its 117,965-token archive point, then append enough new text to cross it.
++    const initialDump = "a".repeat(400_000);
++    const continuationDump = "b".repeat(80_000);
++    const toolState = "Tool state remains retrievable in its own ordered block. ".repeat(40);
++    const baseBody = {
++      messages: [
++        { role: "system", content: "Stable system prefix" },
++        { role: "user", content: initialDump },
++        { role: "assistant", content: "Acknowledged the initial dump." },
++        { role: "tool", tool_call_id: "keep_direct", content: toolState },
++      ],
++    };
++
++    const beforeThreshold = appendPreservingCcrEngine.apply(baseBody, {
++      principalId: "minicpm-131k-principal",
++      modelContextLimit: 131_072,
++    });
++    assert.equal(beforeThreshold.compressed, false);
++
++    const afterThreshold = appendPreservingCcrEngine.apply(
++      {
++        ...baseBody,
++        messages: [...baseBody.messages, { role: "user", content: continuationDump }],
++      },
++      {
++        principalId: "minicpm-131k-principal",
++        modelContextLimit: 131_072,
++        stepConfig: { minArchiveChars: 1, minRetainedMessages: 1 },
++      }
++    );
++    assert.equal(afterThreshold.compressed, true);
++
++    const messages = afterThreshold.body.messages as Array<{ role: string; content: string }>;
++    const archive = messages.find((message) => message.content.startsWith("[CCR retrieve hash="));
++    assert.ok(archive);
++    const restored = restoreArchiveSections(messages, "minicpm-131k-principal");
++    assert.ok(restored.startsWith("Stable system prefix"));
++    assert.ok(restored.includes(`${initialDump}\n\nAcknowledged the initial dump.`));
++    assert.ok(restored.endsWith(toolState));
++    assert.ok(
++      messages.some((message) => message.content.includes("Preview: tool: Tool state remains"))
++    );
++    assert.equal(messages.at(-1)?.content, continuationDump);
++  });
++});
+diff --git a/tests/unit/compression/contextRolloverConfig.test.ts b/tests/unit/compression/contextRolloverConfig.test.ts
+new file mode 100644
+index 00000000..cde4cb3d
+--- /dev/null
++++ b/tests/unit/compression/contextRolloverConfig.test.ts
+@@ -0,0 +1,59 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import {
++  applyDetailConfigUpdate,
++  normalizeContextRolloverConfig,
++} from "../../../src/lib/db/compressionDetailNormalizers.ts";
++import { compressionSettingsUpdateSchema } from "../../../src/shared/validation/compressionConfigSchemas.ts";
++import {
++  DEFAULT_CONTEXT_ROLLOVER_CONFIG,
++  type CompressionConfig,
++} from "../../../open-sse/services/compression/types.ts";
++
++test("context rollover config defaults to disabled with the engine thresholds", () => {
++  assert.deepEqual(normalizeContextRolloverConfig(undefined), DEFAULT_CONTEXT_ROLLOVER_CONFIG);
++  assert.equal(DEFAULT_CONTEXT_ROLLOVER_CONFIG.enabled, false);
++});
++
++test("stored context rollover rows are clamped to the engine bounds and de-duplicated", () => {
++  const normalized = normalizeContextRolloverConfig({
++    enabled: true,
++    triggerPercent: 500,
++    preserveRecentPercent: 0,
++    minRetainedMessages: 3.9,
++    maxArchiveSectionChars: 10,
++    excludedModelKeys: [" openai/gpt-4o ", "openai/gpt-4o", "", 42],
++    currentPromptPipeline: ["lite", "lite"],
++  });
++  assert.equal(normalized.enabled, true);
++  assert.equal(normalized.triggerPercent, 100);
++  assert.equal(normalized.preserveRecentPercent, 1);
++  assert.equal(normalized.minRetainedMessages, 3);
++  assert.equal(normalized.maxArchiveSectionChars, 1_000);
++  assert.deepEqual(normalized.excludedModelKeys, ["openai/gpt-4o"]);
++  assert.deepEqual(normalized.currentPromptPipeline, ["lite"]);
++});
++
++test("the contextRollover settings row is applied during the settings row scan", () => {
++  const config = { enabled: false } as CompressionConfig;
++  applyDetailConfigUpdate(config, "contextRollover", { enabled: true });
++  assert.equal(config.contextRollover?.enabled, true);
++});
++
++test("PUT schema accepts a context rollover patch and rejects out-of-range values", () => {
++  assert.equal(
++    compressionSettingsUpdateSchema.safeParse({
++      contextRollover: { enabled: true, triggerPercent: 85, excludedModelKeys: ["a/b"] },
++    }).success,
++    true
++  );
++  assert.equal(
++    compressionSettingsUpdateSchema.safeParse({ contextRollover: { triggerPercent: 0 } }).success,
++    false
++  );
++  assert.equal(
++    compressionSettingsUpdateSchema.safeParse({ contextRollover: { unknownKey: 1 } }).success,
++    false
++  );
++});
+diff --git a/tests/unit/compression/contextRolloverCurrentPrompt.test.ts b/tests/unit/compression/contextRolloverCurrentPrompt.test.ts
+new file mode 100644
+index 00000000..9f5c31bb
+--- /dev/null
++++ b/tests/unit/compression/contextRolloverCurrentPrompt.test.ts
+@@ -0,0 +1,55 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import {
++  applyCurrentPromptPipeline,
++  findCurrentPromptIndex,
++} from "../../../open-sse/services/compression/contextRollover/currentPrompt.ts";
++
++test("context rollover only normalizes whitespace in the newest user turn", async () => {
++  const history = { role: "user", content: "old   history" };
++  const tool = { role: "tool", content: "tool   output" };
++  const current = { role: "user", content: "new   prompt\n\n\nwith trailing spaces  \n" };
++  const body = { messages: [history, tool, current] };
++
++  const result = await applyCurrentPromptPipeline(body, ["lite"]);
++  const messages = result.body.messages as typeof body.messages;
++
++  assert.equal(result.compressed, true);
++  assert.deepEqual(messages[0], history);
++  assert.deepEqual(messages[1], tool);
++  assert.equal(messages[2].content, "new   prompt\n\nwith trailing spaces\n");
++  assert.deepEqual(result.stats?.techniquesUsed, ["whitespace"]);
++  assert.deepEqual(
++    result.stats?.engineBreakdown?.map((pass) => pass.engine),
++    ["lite"]
++  );
++});
++
++test("context rollover with no selected pass leaves the prompt unchanged", async () => {
++  const body = { messages: [{ role: "user", content: "Keep  this exactly." }] };
++  const result = await applyCurrentPromptPipeline(body, []);
++  assert.equal(result.compressed, false);
++  assert.equal(result.body, body);
++  assert.ok(result.stats);
++});
++
++test("context rollover recognizes a current multimodal user message that contains text", () => {
++  const messages = [
++    { role: "user", content: [{ type: "text", text: "Large pasted prompt" }, { type: "image" }] },
++  ];
++  assert.equal(findCurrentPromptIndex(messages), 0);
++});
++
++test("image-only and tool continuations never rewrite an earlier text turn", async () => {
++  for (const last of [
++    { role: "user", content: [{ type: "image_url", image_url: { url: "example" } }] },
++    { role: "tool", content: "tool output" },
++    { role: "user", content: [{ type: "tool_result", content: "result" }] },
++    { role: "assistant", tool_calls: [{}] },
++  ]) {
++    const body = { messages: [{ role: "user", content: "prior  \n\n\nunchanged" }, last] };
++    assert.equal(findCurrentPromptIndex(body.messages), -1);
++    assert.equal((await applyCurrentPromptPipeline(body, ["lite"])).body, body);
++  }
++});
+diff --git a/tests/unit/compression/contextRolloverLongWindow.test.ts b/tests/unit/compression/contextRolloverLongWindow.test.ts
+new file mode 100644
+index 00000000..6dcffe19
+--- /dev/null
++++ b/tests/unit/compression/contextRolloverLongWindow.test.ts
+@@ -0,0 +1,49 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {
++  appendPreservingCcrEngine,
++  retrieveBlock,
++} from "../../../open-sse/services/compression/engines/appendPreservingCcr/index.ts";
++
++for (const limit of [512_000, 600_000, 768_000]) {
++  test("stable archive and recoverable sections across three replays at " + limit, () => {
++    const principalId = "window-" + limit;
++    const history = Array.from({ length: 48 }, (_, i) => [
++      {
++        role: "user",
++        content:
++          "question " +
++          i +
++          " " +
++          String.fromCharCode(65 + (i % 26)).repeat(Math.ceil((limit * 3.8) / 48)),
++      },
++      { role: "assistant", content: "reference " + i },
++    ]).flat();
++    let previous: string[] = [];
++    for (let turn = 0; turn < 3; turn++) {
++      const last = { role: "user", content: "next " + turn };
++      const response = appendPreservingCcrEngine.apply(
++        { messages: [...history, last] },
++        { principalId, modelContextLimit: limit, requestMaxTokens: 2048 }
++      );
++      assert.equal(response.compressed, true);
++      const sent = response.body.messages as typeof history;
++      assert.deepEqual(sent.at(-1), last);
++      const markers = sent
++        .filter((m) => m.content.startsWith("[CCR retrieve "))
++        .map((m) => m.content);
++      assert.ok(markers.length > 0);
++      assert.deepEqual(markers.slice(0, previous.length), previous);
++      const contents = markers.map((m) =>
++        retrieveBlock(m.match(/hash=([0-9a-f]{24})/)![1], principalId)
++      );
++      assert.ok(contents.every(Boolean));
++      assert.ok(contents.join("").includes(history[0].content + "\n\nreference 0"));
++      previous = markers;
++      history.push(
++        { role: "user", content: "addition " + turn + " " + "X".repeat(96000) },
++        { role: "assistant", content: "acknowledged" }
++      );
++    }
++  });
++}
+diff --git a/tests/unit/compression/contextRolloverScope.test.ts b/tests/unit/compression/contextRolloverScope.test.ts
+new file mode 100644
+index 00000000..0b3b0059
+--- /dev/null
++++ b/tests/unit/compression/contextRolloverScope.test.ts
+@@ -0,0 +1,35 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import { isContextRolloverTarget } from "../../../open-sse/services/compression/contextRollover/scope.ts";
++
++const config = {
++  enabled: true,
++  excludedModelKeys: ["openai/gpt-4o"],
++};
++
++test("context rollover applies to every model except its explicit model exclusions", () => {
++  assert.equal(isContextRolloverTarget(config, { provider: "openai", model: "gpt-4.1" }), true);
++  assert.equal(isContextRolloverTarget(config, { provider: "openai", model: "gpt-4o" }), false);
++});
++
++test("context rollover exclusion keys are case- and whitespace-insensitive", () => {
++  assert.equal(
++    isContextRolloverTarget(
++      { enabled: true, excludedModelKeys: ["  OpenAI/GPT-4o "] },
++      { provider: "openai", model: "gpt-4o" }
++    ),
++    false
++  );
++});
++
++test("disabled or missing context rollover never takes over context handling", () => {
++  assert.equal(
++    isContextRolloverTarget(
++      { ...config, enabled: false },
++      { provider: "openai", model: "gpt-4.1" }
++    ),
++    false
++  );
++  assert.equal(isContextRolloverTarget(undefined, { provider: "openai", model: "gpt-4.1" }), false);
++});
+diff --git a/tests/unit/rollover-observation.test.ts b/tests/unit/rollover-observation.test.ts
+new file mode 100644
+index 00000000..7babef06
+--- /dev/null
++++ b/tests/unit/rollover-observation.test.ts
+@@ -0,0 +1,100 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {
++  observation,
++  priorFetch,
++  markerCount,
++} from "../../open-sse/handlers/chatCore/rolloverObservation.ts";
++import { wins, contextBar } from "../../src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts";
++import type { Sample } from "../../src/lib/db/rolloverReport.ts";
++
++const answer = { choices: [{ finish_reason: "stop", message: { content: "the answer" } }] };
++const call = { function: { name: "omni__omniroute_ccr_retrieve" } };
++const tool = { choices: [{ finish_reason: "tool_calls", message: { tool_calls: [call] } }] };
++const row: Sample = {
++  at: 1,
++  provider: "local",
++  model: "text",
++  input: 450,
++  limit: 1000,
++  reclaimed: 350,
++  blocks: 2,
++  compacted: false,
++  followup: false,
++  trigger: 900,
++  reason: "archived",
++  ...observation(answer, { prompt_tokens_details: { cached_tokens: 0 } }, 10),
++};
++test("zero or missing KV reads still allow a no-fetch win", () => {
++  assert.equal(row.outcome, "direct");
++  assert.equal(row.cache, 0);
++  const samples = [
++    row,
++    { ...row, ...observation(answer, {}, 20) },
++    { ...row, ...observation(tool, { cached_tokens: 40 }, 50) },
++    { ...row, blocks: 0 },
++    { ...row, followup: true },
++    { ...row, ...observation({}, null, null) },
++  ];
++  const stats = wins(samples);
++  assert.deepEqual(
++    [stats.direct, stats.fetches, stats.unscored, stats.scored, stats.cache],
++    [2, 1, 1, 3, 40]
++  );
++  assert.equal(wins([]).rate, null);
++  assert.equal(wins([row]).rate, 100);
++});
++test("unknown, failed, incomplete and unrelated tool responses never become wins", () => {
++  for (const r of [
++    {},
++    { choices: [{ finish_reason: "length", message: { content: "partial" } }] },
++    { choices: [{ finish_reason: "stop", message: { content: "" } }] },
++    { stop_reason: "tool_use", content: [{ type: "tool_use", name: "search" }] },
++  ]) {
++    assert.notEqual(observation(r, null, null).outcome, "direct");
++  }
++  assert.equal(observation(answer, null, null, true).outcome, "failed");
++  assert.equal(observation(answer, null, null, false, true).outcome, "followup");
++  assert.equal(observation(answer, null, null, false, false, true).outcome, "unknown");
++  assert.equal(
++    observation(
++      { status: "completed", output: [{ type: "function_call", name: "omniroute_ccr_retrieve" }] },
++      null,
++      null
++    ).outcome,
++    "fetch"
++  );
++  assert.equal(
++    observation({ stop_reason: "end_turn", content: [{ type: "text", text: "done" }] }, null, null)
++      .outcome,
++    "direct"
++  );
++});
++test("a continuation after CCR stays unscored until the next user question", () => {
++  const messages = [
++    { role: "assistant", tool_calls: [call] },
++    { role: "tool", content: "data" },
++  ];
++  assert.ok(priorFetch({ messages }));
++  assert.ok(!priorFetch({ messages: [...messages, { role: "user", content: "next" }] }));
++  assert.equal(
++    markerCount({ messages: [{ role: "assistant", content: "[CCR retrieve hash=abc]" }] }),
++    1
++  );
++});
++test("reclaimed coverage is a subset of free headroom and never overflows", () => {
++  const b = contextBar(row);
++  assert.equal(b.free, 550);
++  assert.equal(b.untouched, 200);
++  assert.equal(b.recovered, 350);
++  assert.equal(contextBar({ ...row, reclaimed: 900 }).recovered, 550);
++  assert.equal(contextBar({ ...row, input: 1200 }).free, 0);
++  assert.equal(contextBar({ ...row, limit: null }).free, null);
++});
++
++test("the Strata bar uses reported prompt tokens including template overhead", () => {
++  const b = contextBar({ ...row, provider: "llama-cpp", prompt: 510 });
++  assert.equal(b.used,510);
++  assert.equal(b.free,490);
++  assert.equal(b.usedPct,51);
++});
+diff --git a/tests/unit/ui/rollover-report.test.tsx b/tests/unit/ui/rollover-report.test.tsx
+new file mode 100644
+index 00000000..b8c700fd
+--- /dev/null
++++ b/tests/unit/ui/rollover-report.test.tsx
+@@ -0,0 +1,39 @@
++// @vitest-environment jsdom
++import React from "react";
++import { renderToStaticMarkup } from "react-dom/server";
++import { it, expect } from "vitest";
++import { ReportBody } from "../../../src/app/(dashboard)/dashboard/analytics/RolloverReport";
++it("explains net headroom and scores direct answers without a KV hit", () => {
++  const html = renderToStaticMarkup(
++    <ReportBody
++      samples={[
++        {
++          at: 1,
++          provider: "local",
++          model: "test",
++          limit: 1000,
++          input: 430,
++          reclaimed: 350,
++          blocks: 3,
++          reason: "archived",
++          trigger: 900,
++          compacted: false,
++          followup: false,
++          outcome: "direct",
++          ttft: 19,
++          prompt: 430,
++          cache: 0,
++        },
++      ]}
++    />
++  );
++  expect(html).toContain("430 used, 570 free including 350 reclaimed");
++  expect(html).toContain("100.0%");
++  expect(html).toContain("No fetch · win");
++  expect(html).toContain("Provider KV cache reads");
++});
++it("does not show a made-up hit rate for an idle server", () => {
++  const html = renderToStaticMarkup(<ReportBody samples={[]} />);
++  expect(html).toContain("Waiting for a request");
++  expect(html).not.toContain("100.0%");
++});

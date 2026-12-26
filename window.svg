@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 162">
+<rect width="900" height="162" rx="14" fill="#111b29"/>
+<g font-family="Segoe UI, sans-serif" fill="#eef4ff" font-size="18">
+<text x="30" y="37" font-weight="bold">Context window</text><text x="870" text-anchor="end" y="37">100k tokens · example</text>
+<rect x="30" y="58" width="486" height="30" rx="5" fill="#80b8ff"/><rect x="519" y="58" width="199" height="30" rx="5" fill="#58debe"/><rect x="721" y="58" width="149" height="30" rx="5" fill="#647790"/>
+<text x="30" y="126" fill="#80b8ff">58k active</text><text x="519" y="126" fill="#58debe">≈24k recovered</text><text x="721" y="126">18k other free</text></g></svg>
