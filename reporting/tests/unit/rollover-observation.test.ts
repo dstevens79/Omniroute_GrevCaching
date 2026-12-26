@@ -4,13 +4,17 @@ import {
   observation,
   priorFetch,
   markerCount,
+  startWindow,
 } from "../../open-sse/handlers/chatCore/rolloverObservation.ts";
-import { wins, contextBar } from "../../src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts";
+import {
+  reuse,
+  totals,
+  contextBar,
+} from "../../src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts";
 import type { Sample } from "../../src/lib/db/rolloverReport.ts";
 
 const answer = { choices: [{ finish_reason: "stop", message: { content: "the answer" } }] };
 const call = { function: { name: "omni__omniroute_ccr_retrieve" } };
-const tool = { choices: [{ finish_reason: "tool_calls", message: { tool_calls: [call] } }] };
 const row: Sample = {
   at: 1,
   provider: "local",
@@ -25,26 +29,57 @@ const row: Sample = {
   reason: "archived",
   ...observation(answer, { prompt_tokens_details: { cached_tokens: 0 } }, 10),
 };
-test("zero or missing KV reads still allow a no-fetch win", () => {
-  assert.equal(row.outcome, "direct");
-  assert.equal(row.cache, 0);
-  const samples = [
-    row,
-    { ...row, ...observation(answer, {}, 20) },
-    { ...row, ...observation(tool, { cached_tokens: 40 }, 50) },
-    { ...row, blocks: 0 },
-    { ...row, followup: true },
-    { ...row, ...observation({}, null, null) },
-  ];
-  const stats = wins(samples);
-  assert.deepEqual(
-    [stats.direct, stats.fetches, stats.unscored, stats.scored, stats.cache],
-    [2, 1, 1, 3, 40]
+test("KV reuse excludes new input and does not depend on retrieval", () => {
+  const t = { ...row, priorWindow: 50000, prompt: 56000, cache: 49000, blocks: 0 };
+  assert.deepEqual(reuse(t), {
+    prior: 50000,
+    reused: 49000,
+    reread: 1000,
+    added: 6000,
+    processed: 7000,
+    rate: 98,
+  });
+  assert.equal(reuse({ ...t, cache: 50000, outcome: "fetch" })?.rate, 100);
+  assert.equal(reuse({ ...t, cache: 0 })?.rate, 0);
+  assert.equal(reuse({ ...t, cache: null }), null);
+  assert.equal(reuse({ ...t, prompt: 40000 }), null);
+  assert.equal(reuse({ ...t, outcome: "failed" }), null);
+  assert.equal(reuse({ ...t, priorWindow: null }), null);
+  assert.equal(
+    totals([t, { ...t, priorWindow: 10000, cache: 10000 }, row]).rate,
+    (100 * 59000) / 60000
   );
-  assert.equal(wins([]).rate, null);
-  assert.equal(wins([row]).rate, 100);
+  assert.equal(totals([row]).rate, null);
 });
-test("unknown, failed, incomplete and unrelated tool responses never become wins", () => {
+test("group new references once and retain only comparable windows", () => {
+  const sample = (id: string, refs: string[]) =>
+    startWindow(
+      [id],
+      {
+        messages: [
+          { role: "system", content: "[CCR context rollover] instructions" },
+          ...refs.map((x) => ({
+            role: "assistant",
+            content: "[CCR retrieve hash=" + x + " chars=800]",
+          })),
+        ],
+      },
+      () => 10
+    );
+  const first = sample("a", ["A", "B"]);
+  assert.deepEqual(first.snapshot.rolloverGroups, [30]);
+  first.finish({ ...row, prompt: 49000, completion: 1000 });
+  const second = sample("a", ["A", "B"]);
+  assert.equal(second.snapshot.priorWindow, 50000);
+  assert.deepEqual(second.snapshot.rolloverGroups, [30]);
+  second.finish({ ...row, prompt: 56000, completion: 800 });
+  const third = sample("a", ["A", "B", "C"]);
+  assert.deepEqual(third.snapshot.rolloverGroups, [30, 10]);
+  assert.equal(third.snapshot.originalChars, 2400);
+  assert.equal(third.snapshot.priorWindow, null);
+  assert.equal(sample("b", ["A", "B"]).snapshot.priorWindow, null);
+});
+test("response classification remains separate from KV usage", () => {
   for (const r of [
     {},
     { choices: [{ finish_reason: "length", message: { content: "partial" } }] },
@@ -70,7 +105,7 @@ test("unknown, failed, incomplete and unrelated tool responses never become wins
     "direct"
   );
 });
-test("a continuation after CCR stays unscored until the next user question", () => {
+test("recognizes a continuation after CCR independently of KV reuse", () => {
   const messages = [
     { role: "assistant", tool_calls: [call] },
     { role: "tool", content: "data" },
@@ -82,19 +117,24 @@ test("a continuation after CCR stays unscored until the next user question", () 
     1
   );
 });
-test("reclaimed coverage is a subset of free headroom and never overflows", () => {
-  const b = contextBar(row);
-  assert.equal(b.free, 550);
-  assert.equal(b.untouched, 200);
-  assert.equal(b.recovered, 350);
-  assert.equal(contextBar({ ...row, reclaimed: 900 }).recovered, 550);
-  assert.equal(contextBar({ ...row, input: 1200 }).free, 0);
+test("rollover is occupied space, independent of savings", () => {
+  const b = contextBar({ ...row, rolloverGroups: [40, 30] });
+  assert.deepEqual([b.rollover, b.active, b.free], [70, 380, 550]);
   assert.equal(contextBar({ ...row, limit: null }).free, null);
+  assert.equal(contextBar({ ...row, prompt: 510 }).free, 490);
+  assert.equal(contextBar(row).rollover, null);
 });
 
-test("the Strata bar uses reported prompt tokens including template overhead", () => {
-  const b = contextBar({ ...row, provider: "llama-cpp", prompt: 510 });
-  assert.equal(b.used,510);
-  assert.equal(b.free,490);
-  assert.equal(b.usedPct,51);
+test("a failed retry keeps the last measured window and never adds a zero reuse", () => {
+  const open = () => startWindow(["caller", "model", "retry"], { messages: [] }, () => 1);
+  const a = open();
+  a.finish({ ...row, prompt: 49000, completion: 1000 });
+  const failed = open();
+  failed.finish(observation(null, null, null, true));
+  const b = open();
+  assert.equal(b.snapshot.priorWindow, 50000);
+  const measured = { ...row, ...b.snapshot, prompt: 56000, cache: 49000 };
+  const missed = { ...measured, ...observation(null, null, null, true) };
+  assert.equal(totals([missed, measured]).rate, 98);
+  assert.equal(totals([missed, measured]).count, 1);
 });

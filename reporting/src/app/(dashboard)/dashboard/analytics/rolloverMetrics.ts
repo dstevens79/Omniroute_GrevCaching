@@ -1,35 +1,72 @@
 import type { Sample } from "@/lib/db/rolloverReport";
+
 export function contextBar(s: Sample) {
   const limit = s.limit && s.limit > 0 ? s.limit : null;
-  // llama.cpp reports the complete evaluated prompt including template and tool overhead.
-  const measured = s.provider === "llama-cpp" && s.prompt != null && s.prompt > 0;
+  const measured = s.prompt != null && s.prompt > 0;
   const used = measured ? s.prompt! : s.input;
   const free = limit === null ? null : Math.max(0, limit - used);
-  const recovered = free === null ? 0 : Math.min(free, Math.max(0, s.reclaimed));
+  const known = !!s.rolloverGroups || !s.blocks;
+  const groups = s.rolloverGroups ?? [];
+  const total = groups.reduce((a, b) => a + b, 0);
+  const rollover = known ? Math.min(used, total) : null;
+  const active = rollover == null ? null : used - rollover;
+  const scale = limit ? 100 / Math.max(used, limit) : 0;
   return {
     free,
     used,
     measured,
-    recovered,
-    untouched: free === null ? 0 : free - recovered,
-    usedPct: limit ? Math.min(100, (used / limit) * 100) : null,
-    coveredPct: limit ? (recovered / limit) * 100 : 0,
-    triggerPct: limit && s.trigger > 0 ? Math.min(100, (s.trigger / limit) * 100) : null,
+    rollover,
+    active,
+    groups: groups.map((n) => ({
+      tokens: n,
+      width: n * scale * (total > used ? used / total : 1),
+    })),
+    activePct: (active ?? used) * scale,
+    triggerPct: limit && s.trigger > 0 ? Math.min(100, s.trigger * scale) : null,
   };
 }
-export function wins(samples: Sample[]) {
-  const eligible = samples.filter((s) => s.blocks > 0 && !s.followup);
-  const direct = eligible.filter((s) => s.outcome === "direct").length;
-  const fetches = eligible.filter((s) => s.outcome === "fetch").length;
-  const scored = direct + fetches;
-  const receipts = samples.filter((s) => s.cache != null);
+
+export function reuse(s: Sample) {
+  const prior = s.priorWindow;
+  if (
+    !prior ||
+    s.prompt == null ||
+    s.cache == null ||
+    s.cache < 0 ||
+    s.cache > s.prompt ||
+    s.prompt < prior ||
+    s.outcome === "failed" ||
+    s.compacted
+  )
+    return null;
+  const reused = Math.min(s.cache, prior);
+  const reread = prior - reused;
   return {
-    direct,
-    fetches,
-    scored,
-    unscored: eligible.length - scored,
-    rate: scored ? (100 * direct) / scored : null,
-    reported: receipts.length,
-    cache: receipts.reduce((t, s) => t + (s.cache ?? 0), 0),
+    prior,
+    reused,
+    reread,
+    added: s.prompt - prior,
+    processed: s.prompt - s.cache,
+    rate: (100 * reused) / prior,
+  };
+}
+
+export function totals(rows: Sample[]) {
+  let prior = 0,
+    reused = 0,
+    count = 0;
+  for (const row of rows) {
+    const turn = reuse(row);
+    if (!turn) continue;
+    prior += turn.prior;
+    reused += turn.reused;
+    count++;
+  }
+  return {
+    prior,
+    reused,
+    reread: prior - reused,
+    count,
+    rate: prior ? (100 * reused) / prior : null,
   };
 }

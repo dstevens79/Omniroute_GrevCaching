@@ -1,7 +1,7 @@
 "use client";
 import { useState, useEffect } from "react";
 import type { Sample } from "@/lib/db/rolloverReport";
-import { contextBar, wins } from "./rolloverMetrics";
+import { contextBar, reuse, totals } from "./rolloverMetrics";
 import styles from "./rollover.module.css";
 
 type Settings = {
@@ -11,30 +11,263 @@ type Settings = {
     triggerPercent: number;
     preserveRecentPercent: number;
     minRetainedMessages: number;
+    minArchiveChars?: number;
+    maxArchiveSectionChars?: number;
+    excludedModelKeys?: string[];
   };
 };
 const fmt = (x: number | null) => (x == null ? "—" : Math.round(x).toLocaleString());
-const percent = (x: number | null) => (x == null ? "—" : x.toFixed(1) + "%");
+const percent = (x: number | null) => {
+  if (x == null) return "—";
+  if (x > 99.95 && x < 100) return ">99.9%";
+  if (x > 0 && x < 0.05) return "<0.1%";
+  return x.toFixed(1) + "%";
+};
 const keyOf = (s: Sample) => s.provider + "/" + s.model;
 const reason: Record<string, string> = {
   archived: "History archived",
-  "no-tool": "Retrieval tool missing",
+  "no-tool": "Rollover skipped · client did not offer archive retrieval",
+  inactive: "Rollover off",
   "no-limit": "Window unknown",
   "opt-out": "Request opted out",
   excluded: "Model excluded",
   "prompt-only": "Prompt cleanup only",
   "no-change": "History unchanged",
 };
-function outcome(s: Sample) {
-  if (!s.blocks) return reason[s.reason] ?? "No archive";
-  return {
-    direct: "No fetch · win",
-    fetch: "Fetch requested",
-    followup: "After fetch",
-    other: "Other tool",
-    unknown: "Unverified",
-    failed: "Incomplete",
-  }[s.outcome];
+function reuseTone(rate: number | null) {
+  return rate == null
+    ? undefined
+    : rate >= 80
+      ? styles.good
+      : rate >= 50
+        ? styles.mixed
+        : styles.poor;
+}
+function Status({ title }: { title: "Measured" | "Baseline" | "Unmeasured" }) {
+  const measured = title === "Measured",
+    baseline = title === "Baseline";
+  return (
+    <svg
+      role="img"
+      aria-label={title}
+      width="15"
+      height="15"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke={measured ? "#12ad94" : baseline ? "#6496ef" : "#929aaa"}
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <title>{title}</title>
+      <circle cx="10" cy="10" r="8" />
+      <path d={measured ? "M6 10l3 3 5-6" : baseline ? "M10 6v8M6 10h8" : "M7 10h6"} />
+    </svg>
+  );
+}
+
+function CacheSummary({ rows }: { rows: Sample[] }) {
+  const stats = totals(rows);
+  const recent = rows.filter((s) => reuse(s)).slice(0, 5);
+  return (
+    <>
+      <div className={styles.top}>
+        <h3>KV cache reuse</h3>
+        <small>
+          {fmt(stats.count)} of {fmt(rows.length)} turns measured
+        </small>
+      </div>
+      <div className={styles.overview}>
+        <div className={styles.bars}>
+          <div className={styles.top}>
+            <h4>Previous windows</h4>
+            <small>
+              <i />
+              Reused <i />
+              Reread
+            </small>
+          </div>
+          {recent.length ? (
+            recent.map((s, i) => {
+              const t = reuse(s)!;
+              const detail =
+                keyOf(s) +
+                " · " +
+                new Date(s.at).toLocaleString() +
+                " · " +
+                fmt(t.reused) +
+                " reused · " +
+                fmt(t.reread) +
+                " reread · " +
+                fmt(t.added) +
+                " new · " +
+                fmt(t.processed) +
+                " processed";
+              return (
+                <div key={s.at + "-" + i} className={styles.barRow} title={detail}>
+                  <time>{clock(s.at)}</time>
+                  <div className={styles.reuseTrack} role="img" aria-label={detail}>
+                    <div style={{ width: t.rate + "%" }} />
+                  </div>
+                  <b className={reuseTone(t.rate)}>{percent(t.rate)}</b>
+                  <span>{fmt(t.prior)}</span>
+                </div>
+              );
+            })
+          ) : (
+            <p className={styles.blank}>
+              Waiting for two comparable turns with provider usage counts.
+            </p>
+          )}
+          <small>Newest first · window sizes in tokens</small>
+        </div>
+        <div className={styles.summary}>
+          <div>
+            <small>Weighted reuse</small>
+            <strong className={reuseTone(stats.rate)}>{percent(stats.rate)}</strong>
+          </div>
+          <div>
+            <small>Tokens saved</small>
+            <strong>{fmt(stats.count ? stats.reused : null)}</strong>
+            <span>of {fmt(stats.prior)} previous tokens</span>
+          </div>
+          <div>
+            <small>Tokens reread</small>
+            <strong>{fmt(stats.count ? stats.reread : null)}</strong>
+            <span>{percent(stats.rate == null ? null : 100 - stats.rate)} of previous context</span>
+          </div>
+        </div>
+      </div>
+      <details className={styles.explain}>
+        <summary>How reuse is measured</summary>
+        <p>
+          Saved tokens are previous tokens reused from KV cache. Each bar compares cached input with
+          the preceding prompt plus its generated reply. Totals cover the selected period and model.
+          New tokens, changed rollover batches and incomparable windows are excluded.
+        </p>
+      </details>
+    </>
+  );
+}
+const clock = (at: number) =>
+  new Date(at).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+function History({ rows }: { rows: Sample[] }) {
+  const groups = new Map<string, Sample[]>();
+  for (const s of rows.slice(0, 20)) {
+    const key = keyOf(s);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(s);
+  }
+  if (!rows.length) return null;
+  return (
+    <>
+      <div className={styles.top}>
+        <h3>Turn history</h3>
+        <small>
+          Latest {Math.min(rows.length, 20)} of {fmt(rows.length)} turns
+        </small>
+      </div>
+      {Array.from(groups, ([key, group]) => {
+        const columns = ["Time", "Active", "Reused", "Reread", "New", "Processed", "First token"];
+        return (
+          <section key={key} className={styles.history} aria-label={key}>
+            <div className={styles.model}>
+              <h4>{group[0].model}</h4>
+              <small>
+                {group[0].provider} · {group.length} {group.length === 1 ? "turn" : "turns"}
+              </small>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  {columns.map((c) => (
+                    <th scope="col" key={c}>
+                      {c}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {group.map((s, i) => {
+                  const t = reuse(s),
+                    bar = contextBar(s);
+                  const counts =
+                    s.prompt != null && s.cache != null && s.prompt >= s.cache
+                      ? s.prompt - s.cache
+                      : null;
+                  const prior = t ? "Previous window · " + fmt(t.prior) + " tokens" : undefined;
+                  const cells = [
+                    bar.rollover ? (
+                      <span
+                        key="active"
+                        className={styles.activeSplit}
+                        title={"Rollover + active context · " + fmt(bar.used) + " tokens total"}
+                      >
+                        {fmt(bar.rollover) + " + " + fmt(bar.active)}
+                      </span>
+                    ) : (
+                      fmt(bar.active)
+                    ),
+                    <b title={prior} key="reuse">
+                      {fmt(t?.reused ?? null)}
+                      {t && <span className={reuseTone(t.rate)}>{percent(t.rate)}</span>}
+                    </b>,
+                    <b title={prior} key="read">
+                      {fmt(t?.reread ?? null)}
+                      {t && <span className={reuseTone(t.rate)}>{percent(100 - t.rate)}</span>}
+                    </b>,
+                    fmt(t?.added ?? null),
+                    fmt(counts),
+                    s.ttft == null
+                      ? "—"
+                      : s.ttft >= 1000
+                        ? (s.ttft / 1000).toFixed(2) + " s"
+                        : fmt(s.ttft) + " ms",
+                  ];
+                  return (
+                    <tr key={s.at + "-" + i}>
+                      <th scope="row" title={new Date(s.at).toLocaleString()}>
+                        <div>
+                          <Status
+                            title={
+                              t
+                                ? "Measured"
+                                : s.prompt && !s.priorWindow
+                                  ? "Baseline"
+                                  : "Unmeasured"
+                            }
+                          />
+                          <time>{clock(s.at)}</time>
+                        </div>
+                      </th>
+                      {cells.map((cell, n) => (
+                        <td key={columns[n + 1]} data-label={columns[n + 1]}>
+                          {cell}
+                        </td>
+                      ))}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </section>
+        );
+      })}
+      <div className={styles.legend}>
+        {(["Measured", "Baseline", "Unmeasured"] as const).map((label) => (
+          <small key={label}>
+            <Status title={label} />
+            {label}
+          </small>
+        ))}
+      </div>
+    </>
+  );
 }
 function Gauge({ sample: s }: { sample: Sample }) {
   const bar = contextBar(s);
@@ -55,25 +288,32 @@ function Gauge({ sample: s }: { sample: Sample }) {
           <span>{bar.measured ? "provider-reported prompt tokens" : "estimated input tokens"}</span>
         </div>
       </div>
-      {s.limit && bar.usedPct != null ? (
+      {s.limit ? (
         <div
           role="img"
           aria-label={
-            fmt(bar.used) +
-            " used, " +
+            fmt(bar.rollover) +
+            " rollover, " +
+            fmt(bar.active) +
+            " active, " +
             fmt(bar.free) +
-            " free including " +
-            fmt(bar.recovered) +
-            " reclaimed"
+            " free"
           }
           className={styles.track}
         >
-          <div className={styles.used} style={{ width: bar.usedPct + "%" }} />
-          <div className={styles.saved} style={{ width: bar.coveredPct + "%" }} />
+          {bar.groups.map((g, i) => (
+            <div
+              key={i}
+              className={styles.saved}
+              style={{ width: g.width + "%", backgroundColor: i % 2 ? "#0d9488" : "#2dbdaf" }}
+              title={"Rollover " + (i + 1) + " · ≈" + fmt(g.tokens) + " tokens"}
+            />
+          ))}
+          <div className={styles.used} style={{ width: bar.activePct + "%" }} />
           {bar.triggerPct != null && (
             <i
               style={{ left: bar.triggerPct + "%" }}
-              title={"Archive trigger at " + fmt(s.trigger) + " tokens"}
+              title={"Trigger at " + fmt(s.trigger) + " tokens"}
             />
           )}
         </div>
@@ -83,56 +323,85 @@ function Gauge({ sample: s }: { sample: Sample }) {
       <div className={styles.grid}>
         <div>
           <small>
-            <b className={styles.used} />
-            Current context
+            <b className={styles.saved} />
+            Rollover space
           </small>
-          <strong>{fmt(bar.used)}</strong>
-          <span>{percent(bar.usedPct)} of the window</span>
+          <strong>
+            {bar.rollover ? "≈" : ""}
+            {fmt(bar.rollover)}
+          </strong>
+          <span>
+            {bar.rollover == null
+              ? "Footprint unavailable for older sample"
+              : bar.groups.length
+                ? bar.groups.map((g, i) => "R" + (i + 1) + " ≈" + fmt(g.tokens)).join(" + ")
+                : "No references in context"}
+          </span>
         </div>
         <div>
           <small>
-            <b className={styles.saved} />
-            Rollover coverage
+            <b className={styles.used} />
+            Current active context
           </small>
-          <strong>{fmt(s.reclaimed)}</strong>
+          <strong>
+            {bar.rollover ? "≈" : ""}
+            {fmt(bar.active)}
+          </strong>
           <span>
-            {s.blocks} references ·{" "}
-            {s.reclaimed < 0 ? "added overhead" : "estimated tokens removed"}
+            {bar.active == null ? "Only total usage recorded" : "Input outside rollover blocks"}
           </span>
         </div>
         <div>
           <small>
             <b className={styles.free} />
-            Free context
+            Remaining free
           </small>
           <strong>{fmt(bar.free)}</strong>
           <span>
-            {bar.free === null
-              ? "Unknown window"
-              : fmt(bar.untouched) + " unused + " + fmt(bar.recovered) + " reclaimed"}
+            {s.limit && bar.free != null
+              ? percent((100 * bar.free) / s.limit) + " of the window"
+              : "Unknown window"}
           </span>
         </div>
       </div>
+      {s.originalChars ? (
+        <p className={styles.note}>
+          Original archive · {fmt(s.originalChars)} characters across {fmt(s.blocks)} references.
+          {s.referenceChars
+            ? " Compressed to " +
+              fmt(s.referenceChars) +
+              " characters · " +
+              (s.originalChars / s.referenceChars).toFixed(2) +
+              "× compression by character count. "
+            : " "}
+          Rollover space includes previews and shared retrieval instructions.
+        </p>
+      ) : null}
       <div className={styles.note}>
         {reason[s.reason] ?? "Inactive"}
         {s.compacted ? " · Last-resort compaction attempted" : ""}
         {s.trigger > 0 ? " · Trigger at " + fmt(s.trigger) + " tokens" : ""}
-        {s.reason === "no-tool"
-          ? " · Advertise omniroute_ccr_retrieve in the request to enable rollover."
-          : ""}
-        {s.reclaimed > bar.recovered && s.limit
-          ? " · Only reclaimed tokens inside the window are shaded."
-          : ""}{" "}
-        Free space includes room for the reply.
       </div>
     </div>
   );
 }
-export function ReportBody({ samples }: { samples: Sample[] }) {
+type Retrievals = { attempts: number; delivered: number };
+export function ReportBody({
+  samples,
+  retrievals,
+}: {
+  samples: Sample[];
+  retrievals?: Retrievals | null;
+}) {
   const [filter, setFilter] = useState("");
-  const options = [...new Set(samples.map(keyOf))];
-  const rows = filter ? samples.filter((s) => keyOf(s) === filter) : samples;
-  const stats = wins(rows);
+  const turns = samples.filter(
+    (s) => s.outcome !== "failed" && (s.outcome !== "unknown" || s.prompt != null)
+  );
+  const options = [...new Set(turns.map(keyOf))];
+  const rows = filter ? turns.filter((s) => keyOf(s) === filter) : turns;
+  const tracked = rows.filter((s) => s.newReferences != null);
+  const created = tracked.reduce((sum, s) => sum + (s.newReferences ?? 0), 0);
+  const requests = rows.filter((s) => s.outcome === "fetch").length;
   return (
     <>
       {(options.length > 1 || filter) && (
@@ -143,102 +412,58 @@ export function ReportBody({ samples }: { samples: Sample[] }) {
           ))}
         </select>
       )}
+      <h3 className={styles.section}>Context window</h3>
       {rows.length ? (
         <Gauge sample={rows[0]} />
       ) : (
         <div className={styles.blank}>
           <h3>Waiting for a request</h3>
           <p>
-            Send a chat through this instance with rollover enabled. The latest input, archive
-            coverage and remaining space will appear here.
+            Send a chat through this gateway. KV tracking works with rollover and compression turned
+            off.
           </p>
         </div>
       )}
+      <div className={styles.section}>
+        <CacheSummary rows={rows} />
+      </div>
+      <History rows={rows} />
+      <h3 className={styles.section}>Archive retrieval</h3>
       <div className={styles.results}>
         <div>
-          <small>No-fetch win rate</small>
-          <strong>{percent(stats.rate)}</strong>
-          <span>
-            {stats.direct} direct answers · {stats.fetches} fetch requests
-          </span>
+          <small>New references observed</small>
+          <strong>{fmt(tracked.length ? created : null)}</strong>
+          <span>First appearances in tracked windows</span>
         </div>
         <div>
-          <small>Unscored archive requests</small>
-          <strong>{fmt(stats.unscored)}</strong>
-          <span>Other tools, incomplete or unverified</span>
+          <small>Turns requesting retrieval</small>
+          <strong>{fmt(requests)}</strong>
+          <span>Model calls to the CCR tool</span>
         </div>
         <div>
-          <small>Provider KV cache reads</small>
-          <strong>{stats.reported ? fmt(stats.cache) : "—"}</strong>
-          <span>
-            {stats.reported
-              ? "Tokens across " + fmt(stats.reported) + " usage reports"
-              : "No cache usage reported"}
-          </span>
+          <small>Successful MCP retrievals</small>
+          <strong>
+            {retrievals ? fmt(retrievals.delivered) + " / " + fmt(retrievals.attempts) : "—"}
+          </strong>
+          <span>All models · audited CCR calls</span>
         </div>
       </div>
       <p className={styles.note}>
-        A win is a completed answer with archive references and no observed retrieval call. The rate
-        uses wins and fetch requests only. Follow-ups after a fetch are excluded. A provider cache
-        read does not affect this score.
+        Clients need omniroute_ccr_retrieve only to recover archived history. Tool activity does not
+        determine KV reuse.
       </p>
-      {rows.length > 0 && (
-        <>
-          <div className={styles.top}>
-            <h4>Recent requests</h4>
-            <span>
-              Latest {Math.min(20, rows.length)} of {fmt(rows.length)} recorded
-            </span>
-          </div>
-          <div
-            className={styles.scroll}
-            tabIndex={0}
-            role="region"
-            aria-label="Recent rollover requests"
-          >
-            <table>
-              <thead>
-                <tr>
-                  {[
-                    "Time",
-                    "Model",
-                    "Used",
-                    "Removed",
-                    "Free",
-                    "References",
-                    "KV read",
-                    "First token",
-                    "Result",
-                  ].map((x) => (
-                    <th key={x}>{x}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {rows.slice(0, 20).map((s, i) => (
-                  <tr key={s.at + "-" + i}>
-                    <td title={new Date(s.at).toLocaleString()}>
-                      {new Date(s.at).toLocaleTimeString()}
-                    </td>
-                    <td title={keyOf(s)}>{s.model}</td>
-                    <td>{fmt(contextBar(s).used)}</td>
-                    <td>{fmt(s.reclaimed)}</td>
-                    <td>{fmt(contextBar(s).free)}</td>
-                    <td>{fmt(s.blocks)}</td>
-                    <td>{fmt(s.cache)}</td>
-                    <td>{s.ttft == null ? "—" : fmt(s.ttft) + " ms"}</td>
-                    <td>{outcome(s)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </>
-      )}
     </>
   );
 }
-export default function RolloverReport({ since }: { since: string }) {
+export default function RolloverReport({
+  since,
+  manage = false,
+}: {
+  since: string;
+  manage?: boolean;
+}) {
+  const [saved, setSaved] = useState(false);
+  const [retrievals, setRetrievals] = useState<Retrievals | null>(null);
   const [samples, setSamples] = useState<Sample[]>([]);
   const [config, setConfig] = useState<Settings>();
   const [error, setError] = useState(false),
@@ -247,10 +472,7 @@ export default function RolloverReport({ since }: { since: string }) {
   const [refresh, setRefresh] = useState(0);
   const [auto, setAuto] = useState(true);
   const [stamp, setStamp] = useState(0);
-  useEffect(() => {
-    setSamples([]);
-    setStamp(0);
-  }, [since]);
+  const [loadedSince, setLoadedSince] = useState("");
   useEffect(() => {
     const controller = new AbortController();
     let fetching = false;
@@ -264,12 +486,14 @@ export default function RolloverReport({ since }: { since: string }) {
             "/api/settings/compression",
           ].map((url) => fetch(url, { signal: controller.signal, cache: "no-store" }))
         );
-        if (!r.ok || !c.ok) throw Error();
+        if (!r.ok) throw Error();
         const data = await r.json(),
-          settings = await c.json();
+          settings = c.ok ? await c.json() : undefined;
         if (controller.signal.aborted) return;
         setConfig(settings);
         setSamples(data.samples ?? []);
+        setRetrievals(data.retrievals ?? null);
+        setLoadedSince(since);
         setStamp(Date.now());
         setError(false);
       } catch {
@@ -292,6 +516,7 @@ export default function RolloverReport({ since }: { since: string }) {
   const cfg = config?.contextRollover;
   async function save(form: HTMLFormElement) {
     const values = new FormData(form);
+    setSaved(false);
     setBusy(true);
     setFailed(false);
     try {
@@ -301,6 +526,20 @@ export default function RolloverReport({ since }: { since: string }) {
         body: JSON.stringify({
           contextRollover: {
             ...cfg,
+            ...(manage
+              ? {
+                  minArchiveChars: Number(values.get("archive")),
+                  maxArchiveSectionChars: Number(values.get("section")),
+                  excludedModelKeys: Array.from(
+                    new Set(
+                      String(values.get("exclude") ?? "")
+                        .split(/[\n,]/)
+                        .map((x) => x.trim())
+                        .filter(Boolean)
+                    )
+                  ),
+                }
+              : {}),
             enabled: values.has("enabled"),
             triggerPercent: Number(values.get("trigger")),
             preserveRecentPercent: Number(values.get("keep")),
@@ -311,7 +550,8 @@ export default function RolloverReport({ since }: { since: string }) {
       if (!r.ok) throw Error();
       setConfig(await r.json());
       setRefresh((v) => v + 1);
-      form.closest("details")?.removeAttribute("open");
+      setSaved(true);
+      if (!manage) form.closest("details")?.removeAttribute("open");
     } catch {
       setFailed(true);
     } finally {
@@ -338,17 +578,23 @@ export default function RolloverReport({ since }: { since: string }) {
             <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />{" "}
             Live · 10s
           </label>
+          {!manage && (
+            <a className="underline text-sm" href="/dashboard/grevcaching">
+              Manage GrevCaching
+            </a>
+          )}
           <button onClick={() => setRefresh((n) => n + 1)}>Refresh</button>
         </div>
       </div>
       {config && (
-        <details>
+        <details open={manage || undefined} className={manage ? styles.manage : undefined}>
           <summary>
             Settings · Trigger {cfg?.triggerPercent ?? 90}% · Keep recent{" "}
             {cfg?.preserveRecentPercent ?? 10}%
           </summary>
           <form
             key={JSON.stringify(cfg)}
+            onChange={() => setSaved(false)}
             onSubmit={(e) => {
               e.preventDefault();
               void save(e.currentTarget);
@@ -390,20 +636,76 @@ export default function RolloverReport({ since }: { since: string }) {
                 required
               />
             </label>
+            {manage && (
+              <details className={styles.advanced}>
+                <summary>Archive size and model exclusions</summary>
+                <div>
+                  <label>
+                    Minimum archive (characters)
+                    <input
+                      type="number"
+                      name="archive"
+                      required
+                      min={1}
+                      max={1000000}
+                      defaultValue={cfg?.minArchiveChars ?? 600}
+                    />
+                  </label>
+                  <label>
+                    Section limit (characters)
+                    <input
+                      type="number"
+                      name="section"
+                      required
+                      min={1000}
+                      max={1000000}
+                      defaultValue={cfg?.maxArchiveSectionChars ?? 32000}
+                    />
+                  </label>
+                  <label>
+                    Excluded models
+                    <textarea
+                      name="exclude"
+                      rows={2}
+                      defaultValue={cfg?.excludedModelKeys?.join("\n") ?? ""}
+                      placeholder="provider/model, one per line"
+                    />
+                  </label>
+                </div>
+              </details>
+            )}
             <button disabled={busy}>{busy ? "Saving…" : "Apply settings"}</button>
+            {manage && saved && <span role="status">Settings saved</span>}
           </form>
-          {!config.enabled && (
-            <p>Global compression is disabled. Enable it in compression settings first.</p>
+          {manage && (
+            <p className={styles.note}>
+              Trigger sets when older turns can be archived. Keep recent reserves a share of the
+              input budget for direct messages. Clients must offer{" "}
+              <code>omniroute_ccr_retrieve</code> for rollover to run.
+            </p>
           )}
-          {failed && <p role="alert">Settings could not be saved. Retry after signing in.</p>}
+          {!config.enabled && (
+            <p>
+              Global compression is disabled.{" "}
+              <a className="underline" href="/dashboard/context/settings">
+                Open compression settings
+              </a>{" "}
+              to enable it.
+            </p>
+          )}
+          {failed && (
+            <p role="alert">
+              Settings could not be saved. Check the values and your session, then try again.
+            </p>
+          )}
         </details>
       )}
       {error && (
         <p role="alert">Couldn’t refresh the report. Check your dashboard session and retry.</p>
       )}
-      {stamp > 0 && (
+      {loadedSince === since && stamp > 0 && (
         <>
-          <ReportBody samples={samples} />
+          <ReportBody samples={samples} retrievals={retrievals} />
           <span>
             Updated {new Date(stamp).toLocaleTimeString()} · Latest 4,096 records retained locally
           </span>

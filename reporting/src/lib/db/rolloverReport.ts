@@ -8,6 +8,11 @@ export type Snapshot = {
   input: number;
   reclaimed: number;
   blocks: number;
+  rolloverGroups?: number[];
+  originalChars?: number;
+  referenceChars?: number;
+  newReferences?: number;
+  priorWindow?: number | null;
   trigger: number;
   reason: string;
   compacted: boolean;
@@ -15,6 +20,7 @@ export type Snapshot = {
 };
 export type Result = {
   outcome: Decision;
+  completion?: number | null;
   cache: number | null;
   prompt: number | null;
   ttft: number | null;
@@ -67,4 +73,24 @@ export function readRolloverReport(range: string, now = Date.now()): Sample[] {
       ? JSON.parse(row.result)
       : { outcome: "unknown", cache: null, prompt: null, ttft: null }),
   }));
+}
+
+// Count completed MCP operations separately from model tool-call requests.
+// An oversized "try a smaller query" reply did not deliver any archive content.
+export function retrievalCounts(range: string, now = Date.now()) {
+  const days = range === "all" ? null : range === "30d" ? 30 : range === "7d" ? 7 : 1;
+  try {
+    return store()
+      .prepare(
+        `SELECT COUNT(*) AS attempts,
+      COUNT(CASE WHEN success=1 AND COALESCE(output_summary,'') NOT LIKE '%"tooLargeForFull":true%' THEN 1 END) AS delivered
+      FROM mcp_tool_audit WHERE tool_name='omniroute_ccr_retrieve' AND created_at >= datetime(?, 'unixepoch')`
+      )
+      .get(days === null ? 0 : Math.floor(now / 1000) - days * 86400) as {
+      attempts: number;
+      delivered: number;
+    };
+  } catch {
+    return null;
+  }
 }

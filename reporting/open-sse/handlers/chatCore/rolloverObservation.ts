@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolveCcrRetrieveToolName } from "../../services/compression/engines/ccr/protocolInstruction.ts";
 import type { Decision, Result } from "@/lib/db/rolloverReport";
 
@@ -94,13 +95,99 @@ export function observation(
         : internal && outcome !== "fetch"
           ? "unknown"
           : outcome,
-    prompt: number(u.prompt_tokens ?? u.input_tokens),
-    cache: number(
-      u.cache_read_input_tokens ??
-        u.cached_tokens ??
-        record(u.prompt_tokens_details).cached_tokens ??
-        record(u.input_tokens_details).cached_tokens
-    ),
+    completion:
+      internal || failed || u.estimated === true
+        ? null
+        : number(u.completion_tokens ?? u.output_tokens),
+    prompt: internal || u.estimated === true ? null : number(u.prompt_tokens ?? u.input_tokens),
+    cache:
+      internal || u.estimated === true
+        ? null
+        : number(
+            u.cache_read_input_tokens ??
+              u.cached_tokens ??
+              record(u.prompt_tokens_details).cached_tokens ??
+              record(u.input_tokens_details).cached_tokens
+          ),
     ttft: number(ttft),
+  };
+}
+
+// Link only successive requests within one principal, conversation, provider and model.
+// Keep identifiers and marker identities in memory only. An overlapping request has no baseline.
+type Previous = {
+  markers: string[];
+  sizes: number[];
+  window: number | null;
+  waiting: boolean;
+  overlap: boolean;
+};
+const histories = new Map<string, Previous>();
+export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: unknown) => number) {
+  const key = scope ? createHash("sha256").update(JSON.stringify(scope)).digest("hex") : null;
+  const last = key ? histories.get(key) : undefined;
+  const markers: string[] = [],
+    weights: number[] = [];
+  let referenceChars = 0;
+  let originalChars = 0,
+    instruction = 0;
+  for (const m of list(body.messages ?? body.input)) {
+    const c =
+      typeof m.content === "string"
+        ? m.content
+        : list(m.content)
+            .map((p) => p.text)
+            .join("");
+    if (m.role === "system" && c.startsWith("[CCR context rollover]")) {
+      instruction += estimate([m]);
+      referenceChars += c.length;
+    }
+    const match = m.role === "assistant" && /^\[CCR retrieve hash=([^ \]]+) chars=(\d+)\]/.exec(c);
+    if (!match) continue;
+    markers.push(match[1]);
+    referenceChars += c.length;
+    weights.push(estimate([m]));
+    originalChars += Number(match[2]);
+  }
+  // Repeated markers are still present in the current prompt. Group only newly appended
+  // references as the next rollover, never count the same old batch twice.
+  const extendsLast =
+    !!last &&
+    last.markers.length <= markers.length &&
+    last.markers.every((m, i) => m === markers[i]);
+  const sizes = extendsLast ? [...last.sizes] : [];
+  const added = markers.length - (extendsLast ? last.markers.length : 0);
+  if (added) sizes.push(added);
+  if (weights.length) weights[0] += instruction;
+  let offset = 0;
+  const rolloverGroups = sizes.map((n) =>
+    weights.slice(offset, (offset += n)).reduce((a, b) => a + b, 0)
+  );
+  const priorWindow = last && !last.waiting && extendsLast && !added ? last.window : null;
+  const state: Previous = { markers, sizes, window: null, waiting: true, overlap: !!last?.waiting };
+  if (key) {
+    histories.delete(key);
+    histories.set(key, state);
+    if (histories.size > 512) histories.delete(histories.keys().next().value!);
+  }
+  return {
+    snapshot: { rolloverGroups, originalChars, referenceChars, newReferences: added, priorWindow },
+    finish(r: Result) {
+      if (!state.waiting) return;
+      state.waiting = false;
+      if (
+        r.outcome === "failed" &&
+        key &&
+        histories.get(key) === state &&
+        last &&
+        !last.waiting &&
+        !state.overlap
+      ) {
+        histories.set(key, last);
+        return;
+      }
+      if (!state.overlap && r.outcome !== "failed" && r.prompt && r.completion != null)
+        state.window = r.prompt + r.completion;
+    },
   };
 }
