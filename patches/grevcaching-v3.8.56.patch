@@ -1,15 +1,23 @@
 diff --git a/changelog.d/features/15519-context-rollover.md b/changelog.d/features/15519-context-rollover.md
 new file mode 100644
-index 00000000..56bc394f
+index 0000000..56bc394
 --- /dev/null
 +++ b/changelog.d/features/15519-context-rollover.md
 @@ -0,0 +1 @@
 +- **feat(compression):** opt-in context rollover (`compression.contextRollover`, default off): past a share of the model input budget the new registry engine `append-preserving-ccr` archives old history into ordered, retrievable CCR markers while the recent tail stays direct, so the replayed prefix stays byte-stable for provider prompt caching; excluded models keep the normal pipeline, and a request still over the window after the rollover goes through the last-resort compaction pass ([#15519](https://github.com/diegosouzapw/OmniRoute/pull/15519) — thanks @dstevens79)
 diff --git a/open-sse/handlers/chatCore.ts b/open-sse/handlers/chatCore.ts
-index 30c43a3c..999cc073 100644
+index 30c43a3..6ea39ad 100644
 --- a/open-sse/handlers/chatCore.ts
 +++ b/open-sse/handlers/chatCore.ts
-@@ -302,6 +302,10 @@ import {
+@@ -183,6 +183,7 @@ import { getUnsupportedParams, REGISTRY } from "../config/providerRegistry.ts";
+ 
+ import { checkToolCallingRequiredButUnsupported } from "./chatCore/toolCallingRequiredCheck.ts";
+ import { buildExecutorClientHeaders } from "./chatCore/executorClientHeaders.ts";
++import { attachRetrieval, eligibleChat, runRetrieval, type GatewayRetrieval } from "./chatCore/gatewayRetrieval.ts";
+ import { executeProviderRequest as executeProviderRequestLeaf } from "./chatCore/executeProviderRequest.ts";
+ import { runNonStreamingResponse } from "./chatCore/nonStreamingResponse.ts";
+ import {
+@@ -302,6 +303,10 @@ import {
  import { runPluginRequestGate } from "./chatCore/pluginRequestGate.ts";
  import { recordContextEditingTelemetryHook } from "./chatCore/contextEditingTelemetry.ts";
  import { recordCompressionCacheStats } from "./chatCore/compressionCacheStats.ts";
@@ -20,7 +28,7 @@ index 30c43a3c..999cc073 100644
  import { writeCavemanOutputAnalytics } from "./chatCore/cavemanOutputAnalytics.ts";
  import { scheduleQuotaShareConsumption } from "./chatCore/quotaShareConsumption.ts";
  import { runQuotaSharePreHook } from "./chatCore/quotaSharePreHook.ts";
-@@ -946,6 +950,7 @@ async function handleChatCoreInner({
+@@ -946,6 +951,7 @@ async function handleChatCoreInner({
      return duplicate.result;
    }
    const releaseTurnExecution = turnExecution.release;
@@ -28,13 +36,17 @@ index 30c43a3c..999cc073 100644
    let turnExecutionHandedOffToStream = false;
    let drainUnpersistedHttpAttempts = () => {};
    // Set once the stream controller exists; see releaseClientAbortListener in streamHandler.ts.
-@@ -1690,6 +1695,14 @@ async function handleChatCoreInner({
+@@ -1690,6 +1696,18 @@ async function handleChatCoreInner({
    // reactive and last-resort compaction passes. Otherwise an operator selecting
    // "off" still has large histories rewritten by trim_tools/purify_history.
    let reactiveContextCompactionEnabled = false;
 +  // Context rollover owns proactive context handling for eligible requests. Keep the
 +  // concrete last-resort budget guard enabled for requests that still exceed the window.
 +  let contextRolloverActive = false;
++  let gatewayEligible=false;
++  let rolloverDuration=0;
++  let gatewayRetrieval:GatewayRetrieval|undefined;
++  let preparedRollover:Awaited<ReturnType<typeof applyContextRollover>>|undefined;
 +  let traceRollover=false;
 +  let archiveSavings=0;
 +  let rolloverReason="inactive";
@@ -43,7 +55,7 @@ index 30c43a3c..999cc073 100644
    // Keep the LiveZone prefix intact during the proactive pass.
    // Last-resort compaction at the concrete context ceiling remains enabled.
    // Cacheable upstream targets (shouldPreserveCachedHistory) set it too, independently of the
-@@ -1737,6 +1750,72 @@ async function handleChatCoreInner({
+@@ -1737,6 +1755,72 @@ async function handleChatCoreInner({
      let estimatedTokens = await estimateTokensOffload(countedMessages, () =>
        estimateTokens(countedMessages)
      );
@@ -116,25 +128,38 @@ index 30c43a3c..999cc073 100644
      const compressionSettingsResult = await resolveCompressionSettings(log);
      const compressionSettings: CompressionConfig | null = compressionSettingsResult.settings;
      // #8034 — operator-named model/endpoint exclusions bypass the whole pipeline, exactly
-@@ -1940,7 +2019,29 @@ async function handleChatCoreInner({
+@@ -1940,7 +2024,42 @@ async function handleChatCoreInner({
        if (compressionHeader) {
          log?.debug?.("COMPRESSION", `x-omniroute-compression header: ${compressionHeader}`);
        }
 -      const keyCompressionPlan = resolveKeyCompressionPlan(
-+      contextRolloverActive = resolveContextRolloverActivation({
-+        settings: compressionSettings,
-+        provider,
-+        model: effectiveModel,
-+        compressionExcluded,
-+        apiKeyCompressionEnabled,
-+        compressionHeader,
-+        body: body as Record<string, unknown> | null,
-+      });
++      // Supply private retrieval only when this request creates an archive.
++      const ownerId = (apiKeyInfo as {id?:string}|null)?.id;
++      if (compressionSettings?.contextRollover?.enabled &&
++          contextLimitEnforced && targetFormat===FORMATS.OPENAI && sourceFormat===FORMATS.OPENAI &&
++          eligibleChat(body,ownerId) && !getUnsupportedParams(provider,model).includes("tools") &&
++          resolveContextRolloverActivation({settings:compressionSettings,provider,model:effectiveModel,
++            compressionExcluded,apiKeyCompressionEnabled,compressionHeader,body,gatewayCapable:true})) {
++        gatewayEligible=true;
++        const owner=String(ownerId);
++        const reserve=forwardedOutputLimit(body,{targetFormat,modelSupportsMaxTokens:supportsMaxTokens({provider,model}),provider});
++        const rolloverStarted=performance.now();
++        const probe=await applyContextRollover({body,config:compressionSettings.contextRollover,
++          provider,model:effectiveModel,principalId:owner,modelContextLimit:contextLimit,requestMaxTokens:reserve,log});
++        rolloverDuration=Math.round(performance.now()-rolloverStarted);
++        if(probe.archiveStats){
++          const attached=attachRetrieval(body,probe.body,owner,contextLimit-(reserve??0),estimateTokens);
++          if(attached){
++            preparedRollover={...probe,body:attached.body};
++            contextRolloverActive=true;
++            gatewayRetrieval=attached.state;
++          }
++        }
++      }
 +      traceRollover=Boolean(!noLogEnabled && compressionSettings?.enabled && compressionSettings.contextRollover?.enabled);
 +      if(traceRollover){
-+        const {callerSupportsCcrRetrieve}=await import("../services/compression/engines/ccr/protocolInstruction.ts");
 +        rolloverReason=(!apiKeyCompressionEnabled || compressionHeader?.trim().toLowerCase()==="off")?"opt-out":
-+          compressionExcluded?"excluded":!callerSupportsCcrRetrieve(body as Record<string,unknown>)?"no-tool":!contextRolloverActive?"excluded":"no-change";
++          compressionExcluded?"excluded":gatewayEligible?"gateway-ready":"no-tool";
 +      }
 +      if (contextRolloverActive) {
 +        // No other engine may rewrite the replayed prefix the rollover keeps cache-stable.
@@ -147,22 +172,12 @@ index 30c43a3c..999cc073 100644
          config,
          apiKeyInfo?.compressionEngines,
          compressionHeader
-@@ -2075,6 +2176,50 @@ async function handleChatCoreInner({
+@@ -2075,6 +2194,40 @@ async function handleChatCoreInner({
          modelSupportsMaxTokens: supportsMaxTokens({ provider, model }),
          provider,
        });
-+      if (contextRolloverActive && compressionSettings?.contextRollover) {
-+        const rolloverStarted=performance.now();
-+        const rollover = await applyContextRollover({
-+          body: compressionInputBody,
-+          config: compressionSettings.contextRollover,
-+          provider,
-+          model: effectiveModel,
-+          principalId: apiKeyInfo?.id ? String(apiKeyInfo.id) : undefined,
-+          modelContextLimit: contextLimitEnforced ? contextLimit : null,
-+          requestMaxTokens,
-+          log,
-+        });
++      if (preparedRollover && compressionSettings?.contextRollover) {
++        const rollover = preparedRollover;
 +        if(traceRollover){
 +          triggerTokens=contextLimitEnforced?Math.ceil(Math.max(1,contextLimit-Math.max(0,requestMaxTokens??0))*compressionSettings.contextRollover.triggerPercent/100):0;
 +          const a=rollover.archiveStats;
@@ -175,7 +190,7 @@ index 30c43a3c..999cc073 100644
 +          const { createCompressionStats } = await import("../services/compression/stats.ts");
 +          const stats = createCompressionStats(compressionInputBody, rollover.body, "stacked",
 +            [...(rollover.archiveStats?.techniquesUsed ?? []), ...(rollover.currentPromptStats?.techniquesUsed ?? [])],
-+            undefined, Math.round(performance.now()-rolloverStarted));
++            undefined, rolloverDuration);
 +          stats.engine = rollover.archiveStats ? "append-preserving-ccr" : "current-prompt";
 +          const saved = Math.max(0, stats.originalTokens - stats.compressedTokens);
 +          tokensCompressed = (tokensCompressed ?? 0) + saved;
@@ -198,7 +213,7 @@ index 30c43a3c..999cc073 100644
        let adaptiveTelemetry:
          import("../services/compression/adaptiveCompression/types.ts").AdaptiveTelemetry | null =
          null;
-@@ -2103,7 +2248,9 @@ async function handleChatCoreInner({
+@@ -2103,7 +2256,9 @@ async function handleChatCoreInner({
            `adaptive budget-exceeded: target=${adaptiveTelemetry.target} headroomAfter=${adaptiveTelemetry.headroomAfter} stages=${adaptiveTelemetry.stagesApplied.join(",")} (best-effort plan sent, content preserved)`
          );
        }
@@ -209,7 +224,7 @@ index 30c43a3c..999cc073 100644
        // Stacked execution reads config.stackedPipeline. A configured profile that keeps
        // its base pipeline must still honor the request's lossy compression policy.
        if (mode === "stacked" && compressionPlan.stackedPipeline.length > 0) {
-@@ -2132,7 +2279,7 @@ async function handleChatCoreInner({
+@@ -2132,7 +2287,7 @@ async function handleChatCoreInner({
          };
        }
        let compressionAnalyticsRecorded = false;
@@ -218,7 +233,7 @@ index 30c43a3c..999cc073 100644
          // #3890: in a caching context, never compress the system prompt (cacheable prefix)
          // even if the operator disabled preserveSystemPrompt — honors the cache-aware flag
          // that compression planning can only partially apply via the mode string.
-@@ -2373,71 +2520,6 @@ async function handleChatCoreInner({
+@@ -2373,71 +2528,6 @@ async function handleChatCoreInner({
            : "Prompt Compression engines disabled; reactive context compaction is ALSO disabled — large histories will NOT be trimmed before reaching the upstream provider"
        );
      }
@@ -290,7 +305,7 @@ index 30c43a3c..999cc073 100644
      const effectiveCompactionCeiling = getEffectiveCompactionCeiling(contextLimit);
      const COMPRESSION_THRESHOLD = (
        await import("@/lib/db/compression")
-@@ -2468,7 +2550,8 @@ async function handleChatCoreInner({
+@@ -2468,7 +2558,8 @@ async function handleChatCoreInner({
        reactiveContextCompactionEnabled &&
        !skipNativeCodexReactiveCompaction &&
        !protectLiveZonePrefix &&
@@ -300,7 +315,7 @@ index 30c43a3c..999cc073 100644
      ) {
        log?.info?.(
          "CONTEXT",
-@@ -2761,6 +2844,33 @@ async function handleChatCoreInner({
+@@ -2761,6 +2852,40 @@ async function handleChatCoreInner({
      );
    }
    body = outputBudget.body;
@@ -323,8 +338,15 @@ index 30c43a3c..999cc073 100644
 +        if(recorded)return;
 +        recorded=true;
 +        try{
-+          const result=observation(response,usage,ttft,failed,followup,internal);
++          const result=observation(response,gatewayRetrieval?.attempts ? gatewayRetrieval.initialUsage : usage,ttft,failed,followup,internal);
++          // A private continuation changes history, so never use its totals as the next KV baseline.
++          if(gatewayRetrieval?.attempts)result.completion=null;
 +          windowTrace.finish(result);
++          if(gatewayRetrieval?.attempts){
++            result.gatewayAttempts=gatewayRetrieval.attempts;
++            result.gatewayDelivered=gatewayRetrieval.delivered;
++            if(!failed)result.outcome="fetch";
++          }
 +          finishSample(skillRequestId,result);
 +        }
 +        catch{log?.warn?.("CONTEXT","Could not record rollover outcome");}
@@ -334,7 +356,22 @@ index 30c43a3c..999cc073 100644
    const trustedEffortContext = Object.freeze({
      originModel,
      resolvedThinkingEffort,
-@@ -4205,6 +4315,7 @@ async function handleChatCoreInner({
+@@ -3406,7 +3531,13 @@ async function handleChatCoreInner({
+     allowDedup: boolean = false,
+     _policy?: { allowAccountRotation?: boolean },
+     rejection?: HttpAttemptRejectionSlot
+-  ) => executeProviderRequestLeaf(executeProviderRequestDeps, modelToCall, allowDedup, rejection);
++  ) => {
++    const send = (next: Record<string,unknown>) =>
++      executeProviderRequestLeaf({...executeProviderRequestDeps,translatedBody:next,gatewayRetrieval},
++        modelToCall,gatewayRetrieval ? false : allowDedup,rejection);
++    return gatewayRetrieval ? runRetrieval(executeProviderRequestDeps.translatedBody,gatewayRetrieval,send)
++      : send(executeProviderRequestDeps.translatedBody);
++  };
+ 
+   // Snapshot + message count helpers extracted to chatCore/providerRequestRegistration.ts
+   // (chatCore slice 2).
+@@ -4205,6 +4336,7 @@ async function handleChatCoreInner({
    // Non-streaming response
    if (!stream) {
      const nonStreamingOutcome = await runNonStreamingResponse({
@@ -342,7 +379,7 @@ index 30c43a3c..999cc073 100644
        finalizePendingRow,
        agentContext,
        reportSignatureFailure,
-@@ -4354,6 +4465,7 @@ async function handleChatCoreInner({
+@@ -4354,6 +4486,7 @@ async function handleChatCoreInner({
    }
  
    const streamingTailOutcome = await runStreamingTail({
@@ -350,7 +387,7 @@ index 30c43a3c..999cc073 100644
      automaticOpenAIResponses,
      getReplayWindowMs: getIdempotencyWindowMs,
      finalizePendingRow,
-@@ -4459,6 +4571,8 @@ async function handleChatCoreInner({
+@@ -4459,6 +4592,8 @@ async function handleChatCoreInner({
    } finally {
      if (!turnExecutionHandedOffToStream) {
        try {
@@ -361,7 +398,7 @@ index 30c43a3c..999cc073 100644
        // No stream took the turn, so nothing will end the controller: drop its client-abort
 diff --git a/open-sse/handlers/chatCore/contextRollover.ts b/open-sse/handlers/chatCore/contextRollover.ts
 new file mode 100644
-index 00000000..c75301e2
+index 0000000..75c72d9
 --- /dev/null
 +++ b/open-sse/handlers/chatCore/contextRollover.ts
 @@ -0,0 +1,142 @@
@@ -371,7 +408,7 @@ index 00000000..c75301e2
 + * When `compression.contextRollover.enabled` is on, the `append-preserving-ccr` engine owns
 + * context handling for every target except the excluded models: once the request reaches its
 + * trigger share of the model input budget, old history is archived into ordered CCR markers
-+ * (retrievable with `omniroute_ccr_retrieve`) while the recent tail stays direct. Because the
++ * (retrievable with `grevcaching_retrieve`) while the recent tail stays direct. Because the
 + * archive is deterministic, the replayed prefix stays byte-stable between turns, which keeps the
 + * provider's KV/prompt cache warm. The optional `currentPromptPipeline` runs regular engines
 + * on the newest user prompt only, never on the replayed prefix.
@@ -382,9 +419,8 @@ index 00000000..c75301e2
 + * after the rollover (e.g. a retained tail larger than the window) is compacted like any other
 + * request instead of being rejected or forwarded oversized.
 + *
-+ * Like the CCR engine, the rollover only takes over when the caller advertises the
-+ * `omniroute_ccr_retrieve` tool: archived turns are only recoverable through that tool, so a
-+ * caller without it keeps the normal compression pipeline.
++ * Retrieval is gateway-owned on eligible chat
++ * requests that actually archive older messages.
 + *
 + * The engine is resolved through the compression engine registry, like every other engine.
 + */
@@ -392,7 +428,7 @@ index 00000000..c75301e2
 +import { registerBuiltinCompressionEngines } from "../../services/compression/engines/index.ts";
 +import { getCompressionEngine } from "../../services/compression/engines/registry.ts";
 +import { adaptBodyForCompression } from "../../services/compression/bodyAdapter.ts";
-+import { callerSupportsCcrRetrieve } from "../../services/compression/engines/ccr/protocolInstruction.ts";
++
 +import { applyCurrentPromptPipeline } from "../../services/compression/contextRollover/currentPrompt.ts";
 +import { isContextRolloverTarget } from "../../services/compression/contextRollover/scope.ts";
 +import type {
@@ -421,11 +457,12 @@ index 00000000..c75301e2
 +  apiKeyCompressionEnabled: boolean;
 +  compressionHeader: string | null | undefined;
 +  body: Record<string, unknown> | null | undefined;
++  gatewayCapable: boolean;
 +}): boolean {
 +  if (!input.settings?.enabled || input.compressionExcluded || !input.apiKeyCompressionEnabled)
 +    return false;
 +  if (input.compressionHeader?.trim().toLowerCase() === "off") return false;
-+  if (!input.body || !callerSupportsCcrRetrieve(input.body)) return false;
++  if (!input.body || !input.gatewayCapable) return false;
 +  return isContextRolloverTarget(input.settings?.contextRollover, {
 +    provider: input.provider,
 +    model: input.model,
@@ -507,8 +544,335 @@ index 00000000..c75301e2
 +  }
 +  return { body, changed, archiveStats, currentPromptStats };
 +}
+diff --git a/open-sse/handlers/chatCore/executeProviderRequest.ts b/open-sse/handlers/chatCore/executeProviderRequest.ts
+index 858f836..9775b23 100644
+--- a/open-sse/handlers/chatCore/executeProviderRequest.ts
++++ b/open-sse/handlers/chatCore/executeProviderRequest.ts
+@@ -152,7 +152,9 @@ type ChatLog =
+   | null
+   | undefined;
+ 
++import { checkRetrievalWire, type GatewayRetrieval } from "./gatewayRetrieval.ts";
+ export type ExecuteProviderRequestDeps = {
++  gatewayRetrieval?: GatewayRetrieval;
+   isOpenAIResponsesStoreEnabled: (providerSpecificData: unknown) => boolean;
+   trustedComboLiveTest?: boolean;
+   cachePrincipalId?: string | null;
+@@ -456,6 +458,7 @@ export async function executeProviderRequest(
+       toolDisclosure,
+     });
+ 
++    if(deps.gatewayRetrieval)checkRetrievalWire(bodyToSend,deps.gatewayRetrieval);
+     // Global System Prompt — SINGLE injection point (post-translation) for
+     // carrier-ful targets. The old unconditional pre-translation pass
+     // (former chatCore injectSystemPrompt call) was removed: it chained
+diff --git a/open-sse/handlers/chatCore/gatewayRetrieval.ts b/open-sse/handlers/chatCore/gatewayRetrieval.ts
+new file mode 100644
+index 0000000..3e6703f
+--- /dev/null
++++ b/open-sse/handlers/chatCore/gatewayRetrieval.ts
+@@ -0,0 +1,299 @@
++import {
++  handleCcrRetrieve,
++  inspectCcrBlock,
++  MAX_CCR_MCP_FULL_BYTES,
++} from "../../services/compression/engines/ccr/index.ts";
++import { readNonStreamingResponseBody } from "./nonStreamingResponseBody.ts";
++import type { ChatCoreExecutorResult } from "./executeProviderRequest.ts";
++
++type Body = Record<string, unknown>;
++type Call = { id: string; type: "function"; function: { name: string; arguments: string } };
++const name = "grevcaching_retrieve";
++const tool = {
++  type: "function",
++  function: {
++    name,
++    description:
++      "Read one archived conversation block. Copy its exact hash from a CCR reference only when needed. Call separately from other tools.",
++    parameters: {
++      type: "object",
++      properties: { hash: { type: "string", description: "Exact 24-character reference hash" } },
++      required: ["hash"],
++      additionalProperties: false,
++    },
++  },
++};
++export function eligibleChat(body: Body, owner: unknown) {
++  return (
++    !!owner &&
++    Array.isArray(body.messages) &&
++    (body.n == null || body.n === 1) &&
++    (!body.tool_choice || body.tool_choice === "auto") &&
++    !body.functions &&
++    !body.function_call &&
++    (!body.tools ||
++      (Array.isArray(body.tools) &&
++        !body.tools.some((t) => (t?.function?.name ?? t?.name) === name)))
++  );
++}
++function hashes(body: Body) {
++  const found = new Set<string>();
++  if (Array.isArray(body.messages))
++    for (const m of body.messages) {
++      const hash =
++        m?.role === "assistant" &&
++        typeof m.content === "string" &&
++        /^\[CCR retrieve hash=([a-f0-9]{24}) chars=\d+\]/.exec(m.content)?.[1];
++      if (hash) found.add(hash);
++    }
++  return found;
++}
++export function attachRetrieval(
++  before: Body,
++  after: Body,
++  owner: string,
++  budget: number,
++  estimate: (v: unknown) => number
++) {
++  const allowed = hashes(after);
++  for (const h of hashes(before)) allowed.delete(h);
++  if (!allowed.size) return null;
++  const state = {
++    owner,
++    allowed,
++    budget,
++    estimate,
++    attempts: 0,
++    delivered: 0,
++    rounds: 0,
++    initialUsage: undefined as Body | undefined,
++    spent: {} as Body,
++  };
++  return {
++    state,
++    body: { ...after, tools: [...(Array.isArray(after.tools) ? after.tools : []), tool] },
++  };
++}
++export type GatewayRetrieval = NonNullable<ReturnType<typeof attachRetrieval>>["state"];
++export function checkRetrievalWire(body: Body, state: GatewayRetrieval) {
++  if (!Array.isArray(body.tools) || !body.tools.some((t) => t?.function?.name === name))
++    throw Error("Gateway retrieval tool removed before dispatch");
++  const visible = hashes(body);
++  for (const h of state.allowed) if (!visible.has(h)) state.allowed.delete(h);
++}
++function continuation(body: Body, message: Body, state: GatewayRetrieval): Body | null {
++  const calls = Array.isArray(message.tool_calls)
++    ? (message.tool_calls.filter((c: Call) => c?.function?.name === name) as Call[])
++    : [];
++  if (!calls.length) return null;
++  if (++state.rounds > 3 || calls.length > 4 || state.attempts + calls.length > 6)
++    throw Error("Archive retrieval limit reached");
++  const messages = [...(body.messages as unknown[]), { ...message, tool_calls: calls }];
++  for (const call of calls) {
++    state.attempts++;
++    let hash = "";
++    try {
++      hash = JSON.parse(call.function.arguments)?.hash;
++    } catch {
++      /* invalid tool arguments */
++    }
++    let content = "Archive unavailable. Do not infer its contents.";
++    if (typeof hash === "string" && state.allowed.has(hash)) {
++      const meta = inspectCcrBlock(hash, state.owner);
++      if (
++        meta &&
++        meta.bytes <= MAX_CCR_MCP_FULL_BYTES &&
++        meta.contentType.includes("purpose=append-preserving-")
++      ) {
++        const result = handleCcrRetrieve({ hash }, state.owner);
++        if ("content" in result) {
++          if (
++            state.estimate(messages) +
++              state.estimate(result.content) +
++              state.estimate(body.tools) +
++              128 <
++            state.budget
++          ) {
++            content = result.content;
++            state.delivered++;
++          } else content = "Block exceeds the remaining context budget. Do not retry this block.";
++        }
++      }
++    }
++    messages.push({ role: "tool", tool_call_id: call.id, content });
++  }
++  return { ...body, messages };
++}
++// Keep the original leg for KV reporting. Sum provider-reported counts across
++// private continuations for the outward OpenAI usage receipt.
++function sumUsage(previous: Body, current: Body): Body {
++  const result = { ...current };
++  for (const key of [
++    "prompt_tokens",
++    "completion_tokens",
++    "total_tokens",
++    "cached_tokens",
++    "cache_read_input_tokens",
++  ]) {
++    if (typeof previous[key] === "number")
++      result[key] = previous[key] + (typeof current[key] === "number" ? current[key] : 0);
++  }
++  for (const key of ["prompt_tokens_details", "completion_tokens_details"]) {
++    const a = previous[key] as Body | undefined;
++    if (!a) continue;
++    const b = { ...(current[key] as Body | undefined) };
++    for (const [field, v] of Object.entries(a))
++      if (typeof v === "number") b[field] = v + (typeof b[field] === "number" ? b[field] : 0);
++    result[key] = b;
++  }
++  return result;
++}
++function spend(state: GatewayRetrieval, usage?: Body) {
++  if (state.rounds === 1) state.initialUsage = usage;
++  if (usage) state.spent = sumUsage(state.spent, usage);
++}
++type Send = (body: Body) => Promise<ChatCoreExecutorResult>;
++
++// Pass ordinary text through immediately. Only hold the tool-call tail until its
++// fragmented name and arguments have arrived. Never forward a private call to the client.
++async function* relay(
++  response: Response,
++  body: Body,
++  state: GatewayRetrieval,
++  send: Send
++): AsyncGenerator<Uint8Array> {
++  const encoder = new TextEncoder();
++  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
++  const calls: Call[] = [];
++  let receipt: Body | undefined;
++  let partial = "",
++    held = "",
++    reasoning = "",
++    ended = false;
++  try {
++    while (true) {
++      const { value, done } = await reader.read();
++      if (done) ended = true;
++      partial += value ?? "";
++      if (done && partial) partial += "\n\n";
++      if (partial.length > 4_194_304) throw Error("Oversized stream event");
++      let boundary;
++      while ((boundary = /\r?\n\r?\n/.exec(partial))) {
++        let frame = partial.slice(0, boundary.index + boundary[0].length);
++        partial = partial.slice(frame.length);
++        const payload = frame
++          .split(/\r?\n/)
++          .filter((l) => l.startsWith("data:"))
++          .map((l) => l.slice(5).trim())
++          .join("\n");
++        if (payload && payload !== "[DONE]") {
++          const event = JSON.parse(payload);
++          if (event.usage) {
++            receipt = event.usage;
++            if (state.rounds) {
++              event.usage = sumUsage(state.spent, event.usage);
++              frame = "data: " + JSON.stringify(event) + "\n\n";
++            }
++          }
++          const delta = event.choices?.[0]?.delta;
++          if (typeof delta?.reasoning_content === "string") reasoning += delta.reasoning_content;
++          for (const part of delta?.tool_calls ?? []) {
++            const i = part.index ?? 0;
++            if (!Number.isInteger(i) || i < 0 || i >= 128) throw Error("Invalid tool call index");
++            const c = (calls[i] ??= {
++              id: "",
++              type: "function",
++              function: { name: "", arguments: "" },
++            });
++            c.id += part.id ?? "";
++            c.function.name += part.function?.name ?? "";
++            c.function.arguments += part.function?.arguments ?? "";
++          }
++          if (event.error && held) throw Error("Incomplete archive request");
++        }
++        if (calls.length) {
++          held += frame;
++          if (held.length > 4_194_304) throw Error("Oversized tool response");
++        } else yield encoder.encode(frame);
++      }
++      if (done) break;
++    }
++  } finally {
++    if (!ended) await reader.cancel().catch(() => {});
++    reader.releaseLock();
++  }
++  const next = continuation(
++    body,
++    {
++      role: "assistant",
++      content: null,
++      tool_calls: calls,
++      ...(reasoning ? { reasoning_content: reasoning } : {}),
++    },
++    state
++  );
++  if (!next) {
++    if (held || partial) yield encoder.encode(held + partial);
++    return;
++  }
++  spend(state, receipt);
++  const result = await send(next);
++  if (
++    !result.response.ok ||
++    !result.response.body ||
++    !result.response.headers.get("content-type")?.includes("text/event-stream")
++  ) {
++    await result.response.body?.cancel();
++    throw Error("Archive continuation failed");
++  }
++  yield* relay(result.response, next, state, send);
++}
++export async function runRetrieval(
++  body: Body,
++  state: GatewayRetrieval,
++  send: Send
++): Promise<ChatCoreExecutorResult> {
++  let result = await send(body);
++  while (result.response.ok) {
++    const response = result.response;
++    const type = response.headers.get("content-type") ?? "";
++    if (type.includes("text/event-stream") && response.body) {
++      const iter = relay(response, body, state, send);
++      const stream = new ReadableStream<Uint8Array>({
++        async pull(controller) {
++          const item = await iter.next();
++          if (item.done) controller.close();
++          else controller.enqueue(item.value);
++        },
++        async cancel() {
++          await iter.return(undefined);
++        },
++      });
++      return {
++        ...result,
++        response: new Response(stream, { status: response.status, headers: response.headers }),
++      };
++    }
++    if (!type.includes("json")) return result;
++    const text = await readNonStreamingResponseBody(response, type, false);
++    const parsed = JSON.parse(text);
++    const message = parsed.choices?.[0]?.message;
++    const next = message && continuation(body, message, state);
++    if (!next) {
++      const headers = new Headers(response.headers);
++      headers.delete("content-length");
++      if (state.rounds && parsed.usage) parsed.usage = sumUsage(state.spent, parsed.usage);
++      return {
++        ...result,
++        response: new Response(state.rounds ? JSON.stringify(parsed) : text, {
++          status: response.status,
++          headers,
++        }),
++      };
++    }
++    spend(state, parsed.usage);
++    body = next;
++    result = await send(body);
++  }
++  return result;
++}
 diff --git a/open-sse/handlers/chatCore/memorySkillsInjection.ts b/open-sse/handlers/chatCore/memorySkillsInjection.ts
-index b32034b1..37807959 100644
+index b32034b..3780795 100644
 --- a/open-sse/handlers/chatCore/memorySkillsInjection.ts
 +++ b/open-sse/handlers/chatCore/memorySkillsInjection.ts
 @@ -123,8 +123,13 @@ function memoryPlacement(
@@ -527,7 +891,7 @@ index b32034b1..37807959 100644
    };
  }
 diff --git a/open-sse/handlers/chatCore/nonStreamingResponse.ts b/open-sse/handlers/chatCore/nonStreamingResponse.ts
-index 1b75cc4b..7ce0bdd3 100644
+index 1b75cc4..7ce0bdd 100644
 --- a/open-sse/handlers/chatCore/nonStreamingResponse.ts
 +++ b/open-sse/handlers/chatCore/nonStreamingResponse.ts
 @@ -1214,6 +1214,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
@@ -540,12 +904,12 @@ index 1b75cc4b..7ce0bdd3 100644
      // #12150 P1b surface 3 (fix round 1): a video-bridge-observed request's
 diff --git a/open-sse/handlers/chatCore/rolloverObservation.ts b/open-sse/handlers/chatCore/rolloverObservation.ts
 new file mode 100644
-index 00000000..77409bad
+index 0000000..c79adbf
 --- /dev/null
 +++ b/open-sse/handlers/chatCore/rolloverObservation.ts
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,195 @@
 +import { createHash } from "node:crypto";
-+import { resolveCcrRetrieveToolName } from "../../services/compression/engines/ccr/protocolInstruction.ts";
++
 +import type { Decision, Result } from "@/lib/db/rolloverReport";
 +
 +type Obj = Record<string, unknown>;
@@ -561,7 +925,9 @@ index 00000000..77409bad
 +  ];
 +}
 +function fetchTool(calls: unknown[]) {
-+  return !!resolveCcrRetrieveToolName({ tools: calls });
++  return calls
++    .map(record)
++    .some((c) => (record(c.function).name ?? c.name) === "grevcaching_retrieve");
 +}
 +export function priorFetch(body: Obj) {
 +  const history = list(body.messages ?? body.input);
@@ -607,7 +973,7 @@ index 00000000..77409bad
 +  const calls = [
 +    ...choices.flatMap((c) => parts(record(c.message))),
 +    ...parts(r),
-+    ...outputs.filter((o) => o.type === "function_call" || o.type === "mcp_call"),
++    ...outputs.filter((o) => o.type === "function_call"),
 +  ];
 +  if (fetchTool(calls)) return "fetch";
 +  if (calls.length || first?.finish_reason === "tool_calls" || r.stop_reason === "tool_use")
@@ -738,7 +1104,7 @@ index 00000000..77409bad
 +  };
 +}
 diff --git a/open-sse/handlers/chatCore/streamingTail.ts b/open-sse/handlers/chatCore/streamingTail.ts
-index 951fe6d9..cccc201c 100644
+index 951fe6d..cccc201 100644
 --- a/open-sse/handlers/chatCore/streamingTail.ts
 +++ b/open-sse/handlers/chatCore/streamingTail.ts
 @@ -602,6 +602,8 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
@@ -751,7 +1117,7 @@ index 951fe6d9..cccc201c 100644
      if (streamUsage && typeof streamUsage === "object") {
        attachCompressionUsageReceiptAfterAnalytics(streamUsage as Record<string, unknown>, "stream");
 diff --git a/open-sse/services/compression/adaptiveCompression/ladder.ts b/open-sse/services/compression/adaptiveCompression/ladder.ts
-index 49e86dec..efd0c585 100644
+index 49e86de..efd0c58 100644
 --- a/open-sse/services/compression/adaptiveCompression/ladder.ts
 +++ b/open-sse/services/compression/adaptiveCompression/ladder.ts
 @@ -26,7 +26,7 @@ export const DEFAULT_LADDER: LadderStage[] = [
@@ -781,7 +1147,7 @@ index 49e86dec..efd0c585 100644
    ionizer: 0.83, // row sampling, lighter than headroom's full tabular compaction
 diff --git a/open-sse/services/compression/contextRollover/currentPrompt.ts b/open-sse/services/compression/contextRollover/currentPrompt.ts
 new file mode 100644
-index 00000000..e743783d
+index 0000000..e743783
 --- /dev/null
 +++ b/open-sse/services/compression/contextRollover/currentPrompt.ts
 @@ -0,0 +1,94 @@
@@ -881,7 +1247,7 @@ index 00000000..e743783d
 +}
 diff --git a/open-sse/services/compression/contextRollover/scope.ts b/open-sse/services/compression/contextRollover/scope.ts
 new file mode 100644
-index 00000000..8a79d0fe
+index 0000000..8a79d0f
 --- /dev/null
 +++ b/open-sse/services/compression/contextRollover/scope.ts
 @@ -0,0 +1,29 @@
@@ -916,17 +1282,14 @@ index 00000000..8a79d0fe
 +}
 diff --git a/open-sse/services/compression/engines/appendPreservingCcr/index.ts b/open-sse/services/compression/engines/appendPreservingCcr/index.ts
 new file mode 100644
-index 00000000..ee7aab19
+index 0000000..78e97d2
 --- /dev/null
 +++ b/open-sse/services/compression/engines/appendPreservingCcr/index.ts
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,464 @@
 +import { createCompressionStats, estimateCompressionTokens } from "../../stats.ts";
 +import { DEFAULT_APPEND_PRESERVING_CCR_CONFIG, type CompressionResult } from "../../types.ts";
 +import { tryStoreBlock } from "../ccr/index.ts";
-+import {
-+  CCR_PROTOCOL_MARKER_SENTINEL,
-+  resolveCcrRetrieveToolName,
-+} from "../ccr/protocolInstruction.ts";
++import { CCR_PROTOCOL_MARKER_SENTINEL } from "../ccr/protocolInstruction.ts";
 +import type {
 +  CompressionEngine,
 +  CompressionEngineApplyOptions,
@@ -1119,7 +1482,7 @@ index 00000000..ee7aab19
 +  `${CCR_ROLLOVER_SENTINEL} Older context has been replaced in-place by ordered CCR references.`,
 +  "A reference preview and hash are only an index; neither contains the archived conversation.",
 +  "When a question depends on older context, choose the most relevant reference from its preview",
-+  "and make an actual omniroute_ccr_retrieve tool call using that reference's exact hash before",
++  "and make an actual grevcaching_retrieve tool call using that reference's exact hash before",
 +  "answering. Merely mentioning the marker or proposing a tool call is not retrieval; wait for the",
 +  "tool result. Do not answer, quote, or infer archived facts from a preview, hash, or marker.",
 +  "After the tool returns, inspect its result and use the returned archived content as evidence.",
@@ -1133,14 +1496,10 @@ index 00000000..ee7aab19
 +  "instruction.",
 +].join(" ");
 +
-+function injectRolloverInstruction(
-+  messages: MessageLike[],
-+  body: Record<string, unknown>
-+): MessageLike[] {
-+  const name = resolveCcrRetrieveToolName(body) ?? "omniroute_ccr_retrieve";
++function injectRolloverInstruction(messages: MessageLike[]): MessageLike[] {
 +  const instruction = {
 +    role: "system",
-+    content: CCR_ROLLOVER_INSTRUCTION.replace("omniroute_ccr_retrieve", () => name),
++    content: CCR_ROLLOVER_INSTRUCTION,
 +  };
 +  const prior = messages.findIndex(
 +    (m) =>
@@ -1364,7 +1723,7 @@ index 00000000..ee7aab19
 +      newMessages.push(messages[index] as MessageLike);
 +    }
 +
-+    const newBody = { ...body, messages: injectRolloverInstruction(newMessages, body) };
++    const newBody = { ...body, messages: injectRolloverInstruction(newMessages) };
 +    return {
 +      body: newBody,
 +      compressed: true,
@@ -1392,7 +1751,7 @@ index 00000000..ee7aab19
 +
 +export { resetCcrStore, retrieveBlock } from "../ccr/index.ts";
 diff --git a/open-sse/services/compression/engines/index.ts b/open-sse/services/compression/engines/index.ts
-index f2626570..2404c10d 100644
+index f262657..2404c10 100644
 --- a/open-sse/services/compression/engines/index.ts
 +++ b/open-sse/services/compression/engines/index.ts
 @@ -4,6 +4,7 @@ import { rtkEngine } from "./rtk/index.ts";
@@ -1412,7 +1771,7 @@ index f2626570..2404c10d 100644
      { id: "lean-ctx", engine: leanCtxEngine },
      { id: "ionizer", engine: ionizerEngine },
 diff --git a/open-sse/services/compression/engines/types.ts b/open-sse/services/compression/engines/types.ts
-index bea68b18..6015d4f9 100644
+index bea68b1..6015d4f 100644
 --- a/open-sse/services/compression/engines/types.ts
 +++ b/open-sse/services/compression/engines/types.ts
 @@ -66,6 +66,10 @@ export interface CompressionEngineApplyOptions {
@@ -1427,7 +1786,7 @@ index bea68b18..6015d4f9 100644
     *  Anthropic reporta input/cache em buckets disjuntos, OpenAI/xAI reportam
     *  cached como subconjunto do input. Ausente => `unknown` (falha fechado). */
 diff --git a/open-sse/services/compression/types.ts b/open-sse/services/compression/types.ts
-index ec76f0bd..2ab8a112 100644
+index ec76f0b..2ab8a11 100644
 --- a/open-sse/services/compression/types.ts
 +++ b/open-sse/services/compression/types.ts
 @@ -265,6 +265,8 @@ export interface CompressionConfig {
@@ -1489,7 +1848,7 @@ index ec76f0bd..2ab8a112 100644
  export {
    DEFAULT_MCP_ACCESSIBILITY_CONFIG,
 diff --git a/src/app/(dashboard)/dashboard/analytics/CompressionAnalyticsTab.tsx b/src/app/(dashboard)/dashboard/analytics/CompressionAnalyticsTab.tsx
-index ef99f9dd..8a958b61 100644
+index ef99f9d..8a958b6 100644
 --- a/src/app/(dashboard)/dashboard/analytics/CompressionAnalyticsTab.tsx
 +++ b/src/app/(dashboard)/dashboard/analytics/CompressionAnalyticsTab.tsx
 @@ -17,6 +17,7 @@ import { useProviderNodeMap, resolveProviderName } from "@/lib/display/useProvid
@@ -1561,10 +1920,10 @@ index ef99f9dd..8a958b61 100644
  }
 diff --git a/src/app/(dashboard)/dashboard/analytics/RolloverReport.tsx b/src/app/(dashboard)/dashboard/analytics/RolloverReport.tsx
 new file mode 100644
-index 00000000..5926da2d
+index 0000000..f8af374
 --- /dev/null
 +++ b/src/app/(dashboard)/dashboard/analytics/RolloverReport.tsx
-@@ -0,0 +1,716 @@
+@@ -0,0 +1,707 @@
 +"use client";
 +import { useState, useEffect } from "react";
 +import type { Sample } from "@/lib/db/rolloverReport";
@@ -1593,7 +1952,8 @@ index 00000000..5926da2d
 +const keyOf = (s: Sample) => s.provider + "/" + s.model;
 +const reason: Record<string, string> = {
 +  archived: "History archived",
-+  "no-tool": "Rollover skipped · client did not offer archive retrieval",
++  "no-tool": "Rollover skipped · no compatible retrieval route",
++  "gateway-ready": "Gateway retrieval ready · no archive needed",
 +  inactive: "Rollover off",
 +  "no-limit": "Window unknown",
 +  "opt-out": "Request opted out",
@@ -1952,14 +2312,7 @@ index 00000000..5926da2d
 +    </div>
 +  );
 +}
-+type Retrievals = { attempts: number; delivered: number };
-+export function ReportBody({
-+  samples,
-+  retrievals,
-+}: {
-+  samples: Sample[];
-+  retrievals?: Retrievals | null;
-+}) {
++export function ReportBody({ samples }: { samples: Sample[] }) {
 +  const [filter, setFilter] = useState("");
 +  const turns = samples.filter(
 +    (s) => s.outcome !== "failed" && (s.outcome !== "unknown" || s.prompt != null)
@@ -2008,17 +2361,14 @@ index 00000000..5926da2d
 +          <span>Model calls to the CCR tool</span>
 +        </div>
 +        <div>
-+          <small>Successful MCP retrievals</small>
++          <small>Gateway retrievals</small>
 +          <strong>
-+            {retrievals ? fmt(retrievals.delivered) + " / " + fmt(retrievals.attempts) : "—"}
++            {fmt(rows.reduce((n, s) => n + (s.gatewayDelivered ?? 0), 0))} /{" "}
++            {fmt(rows.reduce((n, s) => n + (s.gatewayAttempts ?? 0), 0))}
 +          </strong>
-+          <span>All models · audited CCR calls</span>
++          <span>Delivered / requested</span>
 +        </div>
 +      </div>
-+      <p className={styles.note}>
-+        Clients need omniroute_ccr_retrieve only to recover archived history. Tool activity does not
-+        determine KV reuse.
-+      </p>
 +    </>
 +  );
 +}
@@ -2030,7 +2380,7 @@ index 00000000..5926da2d
 +  manage?: boolean;
 +}) {
 +  const [saved, setSaved] = useState(false);
-+  const [retrievals, setRetrievals] = useState<Retrievals | null>(null);
++
 +  const [samples, setSamples] = useState<Sample[]>([]);
 +  const [config, setConfig] = useState<Settings>();
 +  const [error, setError] = useState(false),
@@ -2059,7 +2409,7 @@ index 00000000..5926da2d
 +        if (controller.signal.aborted) return;
 +        setConfig(settings);
 +        setSamples(data.samples ?? []);
-+        setRetrievals(data.retrievals ?? null);
++
 +        setLoadedSince(since);
 +        setStamp(Date.now());
 +        setError(false);
@@ -2247,8 +2597,8 @@ index 00000000..5926da2d
 +          {manage && (
 +            <p className={styles.note}>
 +              Trigger sets when older turns can be archived. Keep recent reserves a share of the
-+              input budget for direct messages. Clients must offer{" "}
-+              <code>omniroute_ccr_retrieve</code> for rollover to run.
++              input budget for direct messages. On compatible authenticated chat requests the
++              gateway supplies retrieval when history rolls over.
 +            </p>
 +          )}
 +          {!config.enabled && (
@@ -2272,7 +2622,7 @@ index 00000000..5926da2d
 +      )}
 +      {loadedSince === since && stamp > 0 && (
 +        <>
-+          <ReportBody samples={samples} retrievals={retrievals} />
++          <ReportBody samples={samples} />
 +          <span>
 +            Updated {new Date(stamp).toLocaleTimeString()} · Latest 4,096 records retained locally
 +          </span>
@@ -2282,7 +2632,7 @@ index 00000000..5926da2d
 +  );
 +}
 diff --git a/src/app/(dashboard)/dashboard/analytics/page.tsx b/src/app/(dashboard)/dashboard/analytics/page.tsx
-index e6ccc057..042c72d5 100644
+index e6ccc05..042c72d 100644
 --- a/src/app/(dashboard)/dashboard/analytics/page.tsx
 +++ b/src/app/(dashboard)/dashboard/analytics/page.tsx
 @@ -9,6 +9,7 @@ import Icon from "@/shared/components/Icon";
@@ -2342,7 +2692,7 @@ index e6ccc057..042c72d5 100644
            ) : null}
 diff --git a/src/app/(dashboard)/dashboard/analytics/rollover.module.css b/src/app/(dashboard)/dashboard/analytics/rollover.module.css
 new file mode 100644
-index 00000000..ff5480fb
+index 0000000..ff5480f
 --- /dev/null
 +++ b/src/app/(dashboard)/dashboard/analytics/rollover.module.css
 @@ -0,0 +1,504 @@
@@ -2852,7 +3202,7 @@ index 00000000..ff5480fb
 +}
 diff --git a/src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts b/src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts
 new file mode 100644
-index 00000000..18e0a44f
+index 0000000..18e0a44
 --- /dev/null
 +++ b/src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts
 @@ -0,0 +1,72 @@
@@ -2930,7 +3280,7 @@ index 00000000..18e0a44f
 +}
 diff --git a/src/app/(dashboard)/dashboard/grevcaching/page.tsx b/src/app/(dashboard)/dashboard/grevcaching/page.tsx
 new file mode 100644
-index 00000000..8a96e179
+index 0000000..8a96e17
 --- /dev/null
 +++ b/src/app/(dashboard)/dashboard/grevcaching/page.tsx
 @@ -0,0 +1,32 @@
@@ -2967,14 +3317,14 @@ index 00000000..8a96e179
 +  );
 +}
 diff --git a/src/app/api/analytics/compression/route.ts b/src/app/api/analytics/compression/route.ts
-index 7cf671e6..504f7fce 100644
+index 7cf671e..3a4c29d 100644
 --- a/src/app/api/analytics/compression/route.ts
 +++ b/src/app/api/analytics/compression/route.ts
 @@ -10,6 +10,7 @@ import { NextResponse } from "next/server";
  import { z } from "zod";
  export const dynamic = "force-dynamic";
  import { getCompressionAnalyticsSummary } from "@/lib/db/compressionAnalytics";
-+import { readRolloverReport, retrievalCounts } from "@/lib/db/rolloverReport";
++import { readRolloverReport } from "@/lib/db/rolloverReport";
  import { getContextTokenBreakdown } from "@/lib/db/contextTokenAnalytics";
  import { createErrorResponse } from "@/lib/api/errorResponse";
  import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
@@ -2984,7 +3334,7 @@ index 7cf671e6..504f7fce 100644
  
 +    if (url.searchParams.get("view") === "rollover") {
 +      return NextResponse.json(
-+        { samples: readRolloverReport(validSince), retrievals: retrievalCounts(validSince) },
++        { samples: readRolloverReport(validSince) },
 +        { headers: { "Cache-Control": "private, no-store" } }
 +      );
 +    }
@@ -2992,7 +3342,7 @@ index 7cf671e6..504f7fce 100644
  
      return NextResponse.json(summary);
 diff --git a/src/i18n/messages/en.json b/src/i18n/messages/en.json
-index c67c4d41..e3d07920 100644
+index c67c4d4..e3d0792 100644
 --- a/src/i18n/messages/en.json
 +++ b/src/i18n/messages/en.json
 @@ -1477,6 +1477,7 @@
@@ -3004,7 +3354,7 @@ index c67c4d41..e3d07920 100644
      "contextHeadroom": "Headroom",
      "contextSessionDedup": "Session Dedup",
 diff --git a/src/lib/db/compression.ts b/src/lib/db/compression.ts
-index 6f4457ea..646ba1b9 100644
+index 6f4457e..646ba1b 100644
 --- a/src/lib/db/compression.ts
 +++ b/src/lib/db/compression.ts
 @@ -885,6 +885,7 @@ export async function getCompressionSettings(): Promise<CompressionConfig> {
@@ -3016,7 +3366,7 @@ index 6f4457ea..646ba1b9 100644
          break;
        case "contextBudget":
 diff --git a/src/lib/db/compressionDetailNormalizers.ts b/src/lib/db/compressionDetailNormalizers.ts
-index df4eff44..82a7e4db 100644
+index df4eff4..82a7e4d 100644
 --- a/src/lib/db/compressionDetailNormalizers.ts
 +++ b/src/lib/db/compressionDetailNormalizers.ts
 @@ -1,5 +1,6 @@
@@ -3096,10 +3446,10 @@ index df4eff44..82a7e4db 100644
  }
 diff --git a/src/lib/db/rolloverReport.ts b/src/lib/db/rolloverReport.ts
 new file mode 100644
-index 00000000..059a7d35
+index 0000000..3b47400
 --- /dev/null
 +++ b/src/lib/db/rolloverReport.ts
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,78 @@
 +import { getDbInstance } from "./core";
 +
 +export type Decision = "direct" | "fetch" | "other" | "unknown" | "followup" | "failed";
@@ -3122,6 +3472,8 @@ index 00000000..059a7d35
 +};
 +export type Result = {
 +  outcome: Decision;
++  gatewayAttempts?: number;
++  gatewayDelivered?: number;
 +  completion?: number | null;
 +  cache: number | null;
 +  prompt: number | null;
@@ -3176,28 +3528,8 @@ index 00000000..059a7d35
 +      : { outcome: "unknown", cache: null, prompt: null, ttft: null }),
 +  }));
 +}
-+
-+// Count completed MCP operations separately from model tool-call requests.
-+// An oversized "try a smaller query" reply did not deliver any archive content.
-+export function retrievalCounts(range: string, now = Date.now()) {
-+  const days = range === "all" ? null : range === "30d" ? 30 : range === "7d" ? 7 : 1;
-+  try {
-+    return store()
-+      .prepare(
-+        `SELECT COUNT(*) AS attempts,
-+      COUNT(CASE WHEN success=1 AND COALESCE(output_summary,'') NOT LIKE '%"tooLargeForFull":true%' THEN 1 END) AS delivered
-+      FROM mcp_tool_audit WHERE tool_name='omniroute_ccr_retrieve' AND created_at >= datetime(?, 'unixepoch')`
-+      )
-+      .get(days === null ? 0 : Math.floor(now / 1000) - days * 86400) as {
-+      attempts: number;
-+      delivered: number;
-+    };
-+  } catch {
-+    return null;
-+  }
-+}
 diff --git a/src/shared/constants/sidebarVisibility/sections.ts b/src/shared/constants/sidebarVisibility/sections.ts
-index 2f14bcb9..8c45f394 100644
+index 2f14bcb..8c45f39 100644
 --- a/src/shared/constants/sidebarVisibility/sections.ts
 +++ b/src/shared/constants/sidebarVisibility/sections.ts
 @@ -72,6 +72,14 @@ const OMNI_PROXY_ITEMS: readonly SidebarItemDefinition[] = [
@@ -3216,7 +3548,7 @@ index 2f14bcb9..8c45f394 100644
      id: "quota",
      href: "/dashboard/quota",
 diff --git a/src/shared/constants/sidebarVisibility/types.ts b/src/shared/constants/sidebarVisibility/types.ts
-index 24219918..1ad96ca1 100644
+index 2421991..1ad96ca 100644
 --- a/src/shared/constants/sidebarVisibility/types.ts
 +++ b/src/shared/constants/sidebarVisibility/types.ts
 @@ -9,6 +9,7 @@ export const HIDEABLE_SIDEBAR_ITEM_IDS = [
@@ -3228,7 +3560,7 @@ index 24219918..1ad96ca1 100644
    // OmniProxy > Compression Context (Settings → Combos → engines → Studio)
    "context-settings",
 diff --git a/src/shared/validation/compressionConfigSchemas.ts b/src/shared/validation/compressionConfigSchemas.ts
-index 66f1761e..1a99fbc8 100644
+index 66f1761..1a99fbc 100644
 --- a/src/shared/validation/compressionConfigSchemas.ts
 +++ b/src/shared/validation/compressionConfigSchemas.ts
 @@ -182,6 +182,19 @@ export const ccrConfigSchema = z
@@ -3261,10 +3593,10 @@ index 66f1761e..1a99fbc8 100644
      omniglyph: omniglyphConfigSchema.optional(),
 diff --git a/tests/unit/chatcore-context-rollover.test.ts b/tests/unit/chatcore-context-rollover.test.ts
 new file mode 100644
-index 00000000..be86bf82
+index 0000000..f4a8401
 --- /dev/null
 +++ b/tests/unit/chatcore-context-rollover.test.ts
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,526 @@
 +// Context rollover (append-preserving-ccr) through handleChatCore: with the feature on, old
 +// history is archived into ordered CCR markers past the trigger, and a request whose retained
 +// tail alone still exceeds the input budget is NOT left unhandled — the last-resort compaction
@@ -3292,7 +3624,7 @@ index 00000000..be86bf82
 +const originalEnvContext = process.env[ENV_CONTEXT_LIMIT];
 +let upstreamPayload: { messages?: Array<{ role?: string; content?: unknown }> } | null = null;
 +
-+let requestFetch = false;
++let gatewayTest = false;
 +let kvReceipt: Record<string, unknown> | undefined;
 +test.before(async () => {
 +  core.resetDbInstance();
@@ -3305,18 +3637,55 @@ index 00000000..be86bf82
 +    const tool = {
 +      id: "read_1",
 +      type: "function",
-+      function: { name: RETRIEVE_TOOL.function.name, arguments: JSON.stringify({ hash }) },
++      function: { name: "grevcaching_retrieve", arguments: JSON.stringify({ hash }) },
 +    };
++    const needBlock =
++      gatewayTest && !!hash && !upstreamPayload?.messages?.some((m) => m.role === "tool");
 +    if ((upstreamPayload as { stream?: boolean })?.stream) {
-+      const chunks = [
-+        {
-+          choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }],
-+        },
-+        {
-+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-+          usage: kvReceipt ?? { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
-+        },
-+      ];
++      const chunks = needBlock
++        ? [
++            {
++              choices: [
++                {
++                  index: 0,
++                  delta: {
++                    role: "assistant",
++                    tool_calls: [
++                      { index: 0, ...tool, function: { name: "grevcaching_", arguments: "" } },
++                    ],
++                  },
++                  finish_reason: null,
++                },
++              ],
++            },
++            {
++              choices: [
++                {
++                  index: 0,
++                  delta: {
++                    tool_calls: [
++                      {
++                        index: 0,
++                        function: { name: "retrieve", arguments: tool.function.arguments },
++                      },
++                    ],
++                  },
++                  finish_reason: "tool_calls",
++                },
++              ],
++            },
++          ]
++        : [
++            {
++              choices: [
++                { index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null },
++              ],
++            },
++            {
++              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
++              usage: kvReceipt ?? { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
++            },
++          ];
 +      return new Response(
 +        chunks
 +          .map(
@@ -3341,7 +3710,7 @@ index 00000000..be86bf82
 +        created: Date.now(),
 +        model: TEST_MODEL,
 +        choices: [
-+          requestFetch
++          needBlock
 +            ? {
 +                index: 0,
 +                message: { role: "assistant", content: null, tool_calls: [tool] },
@@ -3361,7 +3730,7 @@ index 00000000..be86bf82
 +  if (originalEnvContext === undefined) delete process.env[ENV_CONTEXT_LIMIT];
 +  else process.env[ENV_CONTEXT_LIMIT] = originalEnvContext;
 +  await new Promise((r) => setTimeout(r, 200));
-+  (await import("../../open-sse/mcp-server/audit.ts")).closeAuditDb();
++
 +  core.resetDbInstance();
 +  fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 +});
@@ -3379,15 +3748,11 @@ index 00000000..be86bf82
 +  return messages;
 +}
 +
-+// Archived turns are only recoverable through omniroute_ccr_retrieve, so the rollover only
-+// takes over for callers that advertise it (the OmniRoute MCP tool).
-+const RETRIEVE_TOOL = { type: "function", function: { name: "omniroute_ccr_retrieve" } };
-+
 +function run(
 +  messages: Array<{ role: string; content: string }>,
 +  {
 +    conversationId,
-+    withRetrieveTool = true,
++    withRetrieveTool = false,
 +    compressionHeader,
 +    stream = false,
 +  }: {
@@ -3403,7 +3768,9 @@ index 00000000..be86bf82
 +    model: TEST_MODEL,
 +    messages,
 +    stream,
-+    ...(withRetrieveTool ? { tools: [RETRIEVE_TOOL] } : {}),
++    ...(withRetrieveTool
++      ? { tools: [{ type: "function", function: { name: "omni_tools__omniroute_ccr_retrieve" } }] }
++      : {}),
 +  };
 +  return handleChatCore({
 +    conversationId,
@@ -3503,7 +3870,7 @@ index 00000000..be86bf82
 +  assert.doesNotMatch(upstreamText(), /\[CCR context rollover\]/);
 +});
 +
-+test("a caller without the CCR retrieve tool keeps the normal pipeline", async () => {
++test("ordinary short requests do not receive a tool or archive instructions", async () => {
 +  process.env[ENV_CONTEXT_LIMIT] = "10000";
 +  await updateCompressionSettings({
 +    enabled: true,
@@ -3512,7 +3879,8 @@ index 00000000..be86bf82
 +  });
 +  upstreamPayload = null;
 +
-+  const result = await run(buildHistory(15), { withRetrieveTool: false });
++  const result = await run(buildHistory(1), { withRetrieveTool: false });
++  assert.doesNotMatch(upstreamText(), /grevcaching_retrieve/);
 +
 +  assert.equal(result.success, true, String((result as { error?: string }).error));
 +  assert.doesNotMatch(upstreamText(), /\[CCR context rollover\]/);
@@ -3552,7 +3920,7 @@ index 00000000..be86bf82
 +  assert.equal(upstreamPayload.messages?.length, messages.length);
 +});
 +
-+test("one receipt target covers archiving and prompt cleanup, using the advertised tool name", async () => {
++test("gateway owns retrieval even when a client offers a legacy tool", async () => {
 +  process.env[ENV_CONTEXT_LIMIT] = "10000";
 +  await updateCompressionSettings({
 +    enabled: true,
@@ -3573,52 +3941,19 @@ index 00000000..be86bf82
 +  const before = count();
 +  const messages = buildHistory(15);
 +  messages.at(-1)!.content = "question  \n\n\nanswer";
-+  const original = RETRIEVE_TOOL.function.name;
-+  try {
-+    RETRIEVE_TOOL.function.name = "omni_tools__omniroute_ccr_retrieve";
-+    assert.equal((await run(messages)).success, true);
-+    assert.match(upstreamText(), /actual omni_tools__omniroute_ccr_retrieve tool call/);
-+    assert.equal(count() - before, 1);
-+    const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-+    const [sample] = readRolloverReport("24h");
-+    assert.equal(sample.outcome, "direct");
-+    assert.ok(sample.blocks > 0 && sample.reclaimed > 0);
-+    assert.equal(sample.limit, 10000);
-+    assert.equal(sample.trigger, 9000);
-+    assert.ok(!JSON.stringify(sample).includes("question"));
-+    assert.equal(upstreamPayload?.messages?.at(-1)?.content, "question\n\nanswer");
-+  } finally {
-+    RETRIEVE_TOOL.function.name = original;
-+  }
++  assert.equal((await run(messages, { withRetrieveTool: true })).success, true);
++  assert.match(upstreamText(), /actual grevcaching_retrieve tool call/);
++  assert.equal(count() - before, 1);
++  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
++  const [sample] = readRolloverReport("24h");
++  assert.equal(sample.outcome, "direct");
++  assert.ok(sample.blocks > 0 && sample.reclaimed > 0);
++  assert.equal(sample.limit, 10000);
++  assert.equal(sample.trigger, 9000);
++  assert.ok(!JSON.stringify(sample).includes("question"));
++  assert.equal(upstreamPayload?.messages?.at(-1)?.content, "question\n\nanswer");
 +});
 +
-+test("a provider fetch request is tracked separately and MCP recovers the original exchange", async () => {
-+  process.env[ENV_CONTEXT_LIMIT] = "10000";
-+  await updateCompressionSettings({
-+    enabled: true,
-+    defaultMode: "off",
-+    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
-+  });
-+  requestFetch = true;
-+  const messages = buildHistory(15);
-+  try {
-+    const result = await run(messages);
-+    assert.equal(result.success, true);
-+    const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-+    assert.equal(readRolloverReport("24h")[0].outcome, "fetch");
-+    const hash = upstreamText().match(/retrieve hash=([0-9a-f]{24})/)?.[1];
-+    assert.ok(hash);
-+    const { handleCcrRetrieveTool } =
-+      await import("../../open-sse/mcp-server/tools/compressionTools.ts");
-+    const value = await handleCcrRetrieveTool(
-+      { hash, mode: "full" },
-+      { authInfo: { clientId: "rollover-test", scopes: ["read:compression"] } }
-+    );
-+    assert.ok("content" in value && String(value.content).includes(messages[0].content));
-+  } finally {
-+    requestFetch = false;
-+  }
-+});
 +test("streamed answer without cache counts stays unmeasured", async () => {
 +  process.env[ENV_CONTEXT_LIMIT] = "10000";
 +  await updateCompressionSettings({
@@ -3680,8 +4015,116 @@ index 00000000..be86bf82
 +    kvReceipt = undefined;
 +  }
 +});
++
++for (const stream of [false, true]) {
++  test("gateway retrieves archived history without client tools, stream=" + stream, async () => {
++    process.env[ENV_CONTEXT_LIMIT] = "10000";
++    await updateCompressionSettings({
++      enabled: true,
++      defaultMode: "off",
++      contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
++    });
++    gatewayTest = true;
++    try {
++      const messages = buildHistory(15);
++      const result = await run(messages, { stream, withRetrieveTool: false });
++      assert.equal(result.success, true, String((result as { error?: string }).error));
++      const answer = await result.response.text();
++      assert.ok(answer.includes("ok"), answer.slice(0, 180));
++      assert.doesNotMatch(answer, /grevcaching_retrieve|retrieve hash=|read_1/);
++      const wire = upstreamPayload as unknown as {
++        tools?: Array<{ function: { name: string } }>;
++        messages: Array<{ role: string; content: string }>;
++      };
++      assert.equal(wire.tools?.filter((t) => t.function.name === "grevcaching_retrieve").length, 1);
++      assert.equal(
++        wire.messages.filter((m) => m.content?.startsWith("[CCR context rollover]")).length,
++        1
++      );
++      assert.ok(
++        wire.messages.some((m) => m.role === "tool" && m.content.includes(messages[0].content))
++      );
++      const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
++      assert.equal(readRolloverReport("24h")[0].gatewayDelivered, 1);
++    } finally {
++      gatewayTest = false;
++    }
++  });
++}
++
++test("private retrieval requires an owner and an available tool name", async () => {
++  const { eligibleChat } = await import("../../open-sse/handlers/chatCore/gatewayRetrieval.ts");
++  const body = { messages: buildHistory(15) };
++  assert.equal(eligibleChat(body, undefined), false);
++  assert.equal(eligibleChat({ ...body, tool_choice: "none" }, "owner"), false);
++  assert.equal(
++    eligibleChat(
++      { ...body, tools: [{ type: "function", function: { name: "grevcaching_retrieve" } }] },
++      "owner"
++    ),
++    false
++  );
++  assert.equal(eligibleChat(body, "owner"), true);
++});
++
++test("private retrieval only reads hashes minted for this request and owner", async () => {
++  const { attachRetrieval, runRetrieval, eligibleChat } =
++    await import("../../open-sse/handlers/chatCore/gatewayRetrieval.ts");
++  const { tryStoreBlock } =
++    await import("../../open-sse/services/compression/engines/ccr/index.ts");
++  const stored = tryStoreBlock("private archive text", "owner-x", {
++    source: "compression",
++    contentType: "text/plain; purpose=append-preserving-history-section",
++  });
++  if (!stored.stored) throw Error("fixture failed");
++  const marker = { role: "assistant", content: "[CCR retrieve hash=" + stored.hash + " chars=20]" };
++  const body = { messages: [marker] };
++  assert.equal(eligibleChat(body, null), false);
++  assert.equal(eligibleChat({ ...body, tool_choice: "none" }, "owner-x"), false);
++  assert.equal(
++    attachRetrieval(body, body, "owner-x", 10000, () => 5),
++    null
++  );
++  for (const [owner, hash] of [
++    ["owner-y", stored.hash],
++    ["owner-x", "b".repeat(24)],
++  ]) {
++    const ctx = attachRetrieval({ messages: [] }, body, owner, 10000, () => 5)!;
++    let sends = 0;
++    const r = await runRetrieval(ctx.body, ctx.state, async (next) => {
++      if (++sends === 2) assert.doesNotMatch(JSON.stringify(next), /private archive text/);
++      return {
++        response: Response.json({
++          choices: [
++            {
++              message:
++                sends === 1
++                  ? {
++                      role: "assistant",
++                      tool_calls: [
++                        {
++                          id: "call",
++                          type: "function",
++                          function: {
++                            name: "grevcaching_retrieve",
++                            arguments: JSON.stringify({ hash }),
++                          },
++                        },
++                      ],
++                    }
++                  : { role: "assistant", content: "done" },
++            },
++          ],
++          usage: { prompt_tokens: 300, completion_tokens: 2, total_tokens: 302 },
++        }),
++      };
++    });
++    assert.equal(ctx.state.delivered, 0);
++    assert.equal((await r.response.json()).usage.total_tokens, 604);
++  }
++});
 diff --git a/tests/unit/chatcore-memory-skills-injection.test.ts b/tests/unit/chatcore-memory-skills-injection.test.ts
-index 0d48462c..8a6dcc97 100644
+index 0d48462..8a6dcc9 100644
 --- a/tests/unit/chatcore-memory-skills-injection.test.ts
 +++ b/tests/unit/chatcore-memory-skills-injection.test.ts
 @@ -25,7 +25,9 @@ function resetSkillsRegistry() {
@@ -3755,7 +4198,7 @@ index 0d48462c..8a6dcc97 100644
 +});
 diff --git a/tests/unit/compression/appendPreservingCcr.test.ts b/tests/unit/compression/appendPreservingCcr.test.ts
 new file mode 100644
-index 00000000..f35a3b30
+index 0000000..896cd72
 --- /dev/null
 +++ b/tests/unit/compression/appendPreservingCcr.test.ts
 @@ -0,0 +1,461 @@
@@ -3835,7 +4278,7 @@ index 00000000..f35a3b30
 +    )?.content;
 +    assert.ok(instruction);
 +    assert.match(instruction, /preview and hash are only an index/i);
-+    assert.match(instruction, /make an actual omniroute_ccr_retrieve tool call/i);
++    assert.match(instruction, /make an actual grevcaching_retrieve tool call/i);
 +    assert.match(instruction, /proposing a tool call is not retrieval/i);
 +    assert.match(instruction, /do not answer.*from a preview, hash, or marker/i);
 +    assert.match(instruction, /After the tool returns, inspect its result/i);
@@ -3854,7 +4297,7 @@ index 00000000..f35a3b30
 +        { role: "assistant", content: "Recent answer" },
 +        { role: "user", content: "Current request" },
 +      ],
-+      tools: [{ type: "function", function: { name: "omniroute_ccr_retrieve" } }],
++      tools: [{ type: "function", function: { name: "grevcaching_retrieve" } }],
 +    };
 +
 +    const result = appendPreservingCcrEngine.apply(body, {
@@ -4222,7 +4665,7 @@ index 00000000..f35a3b30
 +});
 diff --git a/tests/unit/compression/contextRolloverConfig.test.ts b/tests/unit/compression/contextRolloverConfig.test.ts
 new file mode 100644
-index 00000000..cde4cb3d
+index 0000000..cde4cb3
 --- /dev/null
 +++ b/tests/unit/compression/contextRolloverConfig.test.ts
 @@ -0,0 +1,59 @@
@@ -4287,7 +4730,7 @@ index 00000000..cde4cb3d
 +});
 diff --git a/tests/unit/compression/contextRolloverCurrentPrompt.test.ts b/tests/unit/compression/contextRolloverCurrentPrompt.test.ts
 new file mode 100644
-index 00000000..9f5c31bb
+index 0000000..9f5c31b
 --- /dev/null
 +++ b/tests/unit/compression/contextRolloverCurrentPrompt.test.ts
 @@ -0,0 +1,55 @@
@@ -4348,7 +4791,7 @@ index 00000000..9f5c31bb
 +});
 diff --git a/tests/unit/compression/contextRolloverLongWindow.test.ts b/tests/unit/compression/contextRolloverLongWindow.test.ts
 new file mode 100644
-index 00000000..6dcffe19
+index 0000000..6dcffe1
 --- /dev/null
 +++ b/tests/unit/compression/contextRolloverLongWindow.test.ts
 @@ -0,0 +1,49 @@
@@ -4403,7 +4846,7 @@ index 00000000..6dcffe19
 +}
 diff --git a/tests/unit/compression/contextRolloverScope.test.ts b/tests/unit/compression/contextRolloverScope.test.ts
 new file mode 100644
-index 00000000..0b3b0059
+index 0000000..0b3b005
 --- /dev/null
 +++ b/tests/unit/compression/contextRolloverScope.test.ts
 @@ -0,0 +1,35 @@
@@ -4444,7 +4887,7 @@ index 00000000..0b3b0059
 +});
 diff --git a/tests/unit/rollover-observation.test.ts b/tests/unit/rollover-observation.test.ts
 new file mode 100644
-index 00000000..9dfcdab7
+index 0000000..1182d58
 --- /dev/null
 +++ b/tests/unit/rollover-observation.test.ts
 @@ -0,0 +1,140 @@
@@ -4464,7 +4907,7 @@ index 00000000..9dfcdab7
 +import type { Sample } from "../../src/lib/db/rolloverReport.ts";
 +
 +const answer = { choices: [{ finish_reason: "stop", message: { content: "the answer" } }] };
-+const call = { function: { name: "omni__omniroute_ccr_retrieve" } };
++const call = { function: { name: "grevcaching_retrieve" } };
 +const row: Sample = {
 +  at: 1,
 +  provider: "local",
@@ -4543,7 +4986,7 @@ index 00000000..9dfcdab7
 +  assert.equal(observation(answer, null, null, false, false, true).outcome, "unknown");
 +  assert.equal(
 +    observation(
-+      { status: "completed", output: [{ type: "function_call", name: "omniroute_ccr_retrieve" }] },
++      { status: "completed", output: [{ type: "function_call", name: "grevcaching_retrieve" }] },
 +      null,
 +      null
 +    ).outcome,
@@ -4590,7 +5033,7 @@ index 00000000..9dfcdab7
 +});
 diff --git a/tests/unit/ui/rollover-report.test.tsx b/tests/unit/ui/rollover-report.test.tsx
 new file mode 100644
-index 00000000..9d67704a
+index 0000000..fb6f3f0
 --- /dev/null
 +++ b/tests/unit/ui/rollover-report.test.tsx
 @@ -0,0 +1,99 @@
@@ -4662,7 +5105,7 @@ index 00000000..9d67704a
 +    newReferences: 0,
 +  };
 +  const html = renderToStaticMarkup(
-+    <ReportBody samples={[sample]} retrievals={{ attempts: 3, delivered: 2 }} />
++    <ReportBody samples={[{ ...sample, gatewayAttempts: 3, gatewayDelivered: 2 }]} />
 +  );
 +  expect(html).toContain("98.0%");
 +  expect(html).toContain("2.0%");
