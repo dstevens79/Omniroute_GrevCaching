@@ -1,12 +1,15 @@
 # GrevCaching
 
-**How much of your conversation did the model have to read again?**
+**How much of your conversation did the model have to read again per turn?**
+**How big can your context window actually be if treated properly?**
 
-GrevCaching measures KV cache reuse on everyday chat turns and helps long conversations fit in the model's context window. It runs inside OmniRoute. Open **OmniProxy → GrevCaching** to see both measurements and manage rollover.
+GrevCaching ensures KV cache reuse on every chat turn and helps longer conversations fit in any model's limited context windows. It runs inside OmniRoute. Open **OmniProxy → GrevCaching** to see both measurements and manage rollover.
 
 You can use the cache report with compression turned off. Rollover is optional. Archive retrieval comes into play when the model needs an older detail.
 
-** *HIGHLY SUGGESTED TO DISABLE ALL OTHER COMPRESSION TYPES WHILE USING GREVCACHING - CCR TAGGING IS EMBEDDED IT DOES NOT NEED TO BE "ON" TO WORK PROPERLY FOR THIS* **
+** *HIGHLY SUGGESTED TO DISABLE ALL OTHER COMPRESSION TYPES WHILE USING GREVCACHING - CCR TAGGING IS EMBEDDED IT DOES NOT NEED TO BE "ON" TO WORK PROPERLY FOR THIS. OMNIROUTE STANDARD COMPRESSION METHODS TREATS THE WHOLE CONTEXT STACK BREAKING GREVCACHING* **
+
+*The gains from the rollover compression engine far outweigh any potential per turn recompression that causes the kv cache to be different per turn in both performance and token counts - also standard omniroute compression destroys the work underlying the primary function of Grevcaching 100%*
 
 [Install the dashboard](#install-the-dashboard) · [Configure rollover](#configure-rollover) · [Inspect the calculations](reporting/src/app/%28dashboard%29/dashboard/analytics/rolloverMetrics.ts)
 
