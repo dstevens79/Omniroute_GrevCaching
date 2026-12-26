@@ -6,6 +6,8 @@ GrevCaching measures KV cache reuse on everyday chat turns and helps long conver
 
 You can use the cache report with compression turned off. Rollover is optional. Archive retrieval comes into play when the model needs an older detail.
 
+** *HIGHLY SUGGESTED TO DISABLE ALL OTHER COMPRESSION TYPES WHILE USING GREVCACHING - CCR TAGGING IS EMBEDDED IT DOES NOT NEED TO BE "ON" TO WORK PROPERLY FOR THIS* **
+
 [Install the dashboard](#install-the-dashboard) · [Configure rollover](#configure-rollover) · [Inspect the calculations](reporting/src/app/%28dashboard%29/dashboard/analytics/rolloverMetrics.ts)
 
 ![GrevCaching dashboard showing context occupancy, five recent KV reuse bars, running totals and turn history grouped by model](docs/grevcaching-dashboard.png)
@@ -105,7 +107,11 @@ To check KV reporting first, send two turns in one conversation using a provider
 ## Configure rollover
 
 1. Enable global compression in **Compression Settings**. On the GrevCaching page, select **Enable rollover**.
-2. Choose a trigger and the recent history to preserve. A 90% trigger applies to the input budget after reserving output space. Keeping 10% recent reserves that share of the input budget for direct messages. The minimum message count protects the newest turns.
+** again.... *HIGHLY SUGGESTED TO DISABLE ALL OTHER COMPRESSION TYPES WHILE USING GREVCACHING - CCR TAGGING IS EMBEDDED IT DOES NOT NEED TO BE "ON" TO WORK PROPERLY FOR THIS* **
+2. Choose a trigger and the recent history to preserve.
+  2.a A 90% trigger applies to the input budget after reserving output space.
+  2.b Keeping a recent percentage preserves that end share of the cache and reattaches it at the end of the compressed section for recalling recent messages in the conversation and not leave it forced to dig up tags right away.
+  2.c The minimum message count protects x number of newest turns at minimum.
 3. Under **Archive size and model exclusions**, adjust the minimum archive size, section limit and any excluded `provider/model` entries. Select **Apply settings**.
 4. Connect a client with `omniroute_ccr_retrieve`. Test with a distinctive fact early in a long conversation. After rollover, ask for that fact and check both the retrieval request and the MCP result.
 
