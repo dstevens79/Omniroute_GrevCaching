@@ -1,7 +1,4 @@
-// Context rollover (append-preserving-ccr) through handleChatCore: with the feature on, old
-// history is archived into ordered CCR markers past the trigger, and a request whose retained
-// tail alone still exceeds the input budget is NOT left unhandled — the last-resort compaction
-// pass still runs, so the request succeeds instead of being rejected or sent oversized.
+// GrevCaching preserves whole exchanges and rejects an oversized protected tail.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -248,7 +245,7 @@ test("past the trigger, old history is archived into ordered CCR markers upstrea
   );
 });
 
-test("a request whose retained tail exceeds the window is still compacted, not rejected", async () => {
+test("a protected tail over budget is rejected without dropping history", async () => {
   process.env[ENV_CONTEXT_LIMIT] = "4000";
   // minRetainedMessages=100 keeps every message direct, so the rollover cannot archive
   // anything and the body stays above the 4000-token window.
@@ -266,17 +263,42 @@ test("a request whose retained tail exceeds the window is still compacted, not r
 
   const result = await run(messages);
 
+  assert.equal(result.success, false);
+  assert.match(String(result.error), /input exceeds|context length/i);
+  assert.equal(upstreamPayload, null);
+});
+
+test("an oversized newest turn cannot evict live CCR markers", async () => {
+  process.env[ENV_CONTEXT_LIMIT] = "12000";
+  await updateCompressionSettings({
+    enabled: true,
+    defaultMode: "off",
+    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
+  });
+  const history = buildHistory(20);
+  const send = (messages: typeof history) =>
+    run(structuredClone(messages), { conversationId: "protected" });
+  assert.equal((await send(history)).success, true);
+  const prefix = upstreamText().match(/retrieve hash=[0-9a-f]{24}/g);
+  assert.ok(prefix?.length);
+  upstreamPayload = null;
+  const tail = { role: "assistant", content: "OK" };
+  const oversized = await send([
+    ...history,
+    tail,
+    { role: "user", content: "enormous ".repeat(18000) },
+  ]);
+  assert.equal(oversized.success, false);
+  assert.equal(upstreamPayload, null);
   assert.equal(
-    result.success,
-    true,
-    `expected last-resort compaction to rescue the request, got: ${
-      (result as { error?: string }).error
-    }`
+    (await send([...history, tail, { role: "user", content: "short retry" }])).success,
+    true
   );
-  assert.ok(upstreamPayload, "expected an upstream dispatch");
-  assert.ok(
-    (upstreamPayload.messages?.length ?? 0) < messages.length,
-    "the oversized history must be compacted before dispatch"
+  assert.deepEqual(
+    upstreamText()
+      .match(/retrieve hash=[0-9a-f]{24}/g)
+      ?.slice(0, prefix.length),
+    prefix
   );
 });
 
@@ -1072,4 +1094,86 @@ test("rollover deducts the output reserve once and respects independent input ca
     assert.equal(result.compressed, false);
     assert.equal(result.body, body);
   }
+});
+
+test("full-history clients keep a fixed archive until the projected window triggers again", async () => {
+  process.env[ENV_CONTEXT_LIMIT] = "12000";
+  await updateCompressionSettings({
+    enabled: true,
+    defaultMode: "off",
+    contextRollover: {
+      ...DEFAULT_CONTEXT_ROLLOVER_CONFIG,
+      enabled: true,
+      triggerPercent: 90,
+      preserveRecentPercent: 10,
+    },
+  });
+  const history = buildHistory(19);
+  const send = async (id: string) => {
+    const result = await run(structuredClone(history), { conversationId: id });
+    assert.equal(result.success, true);
+    const messages = upstreamPayload!.messages!;
+    const markers = messages.filter((m) => String(m.content).startsWith("[CCR retrieve hash="));
+    return { markers, messages };
+  };
+  const first = await send("static");
+  assert.ok(first.markers.length > 0);
+  const append = (i: number) =>
+    history.push(
+      { role: "assistant", content: "response " + i + " " + "reply ".repeat(220) },
+      { role: "user", content: "follow-up " + i + " " + "question ".repeat(140) }
+    );
+  for (let i = 1; i <= 3; i++) {
+    append(i);
+    const next = await send("static");
+    assert.deepEqual(next.markers, first.markers);
+    assert.ok(next.messages.length > first.messages.length);
+    assert.equal(next.messages.at(-1)?.content, history.at(-1)?.content);
+  }
+  const separate = await send("independent");
+  assert.ok(separate.markers.length > first.markers.length);
+  for (let i = 4; i <= 15; i++) append(i);
+  const second = await send("static");
+  assert.ok(second.markers.length > first.markers.length);
+  assert.deepEqual(second.markers.slice(0, first.markers.length), first.markers);
+  append(16);
+  assert.deepEqual((await send("static")).markers, second.markers);
+  history[0].content = "Edited early message. " + "replacement ".repeat(140);
+  assert.notDeepEqual((await send("static")).markers[0], first.markers[0]);
+});
+
+test("calibrated pressure rolls over before the uncalibrated character threshold", async () => {
+  const { recordEstimatorCalibrationFromUsage } =
+    await import("../../open-sse/services/estimatorCalibration.ts");
+  const { estimateCompressionTokens } =
+    await import("../../open-sse/services/compression/stats.ts");
+  const { estimateCalibratedFinalInputTokens } =
+    await import("../../open-sse/handlers/chatCore/contextEstimation.ts");
+  const { prepareGatewayRollover } =
+    await import("../../open-sse/handlers/chatCore/contextRollover.ts");
+  const model = "calibrated-ccr-test";
+  const body = { messages: buildHistory(12) };
+  const limit = Math.ceil(estimateCompressionTokens(body) * 1.4);
+  for (let i = 0; i < 20; i++)
+    recordEstimatorCalibrationFromUsage({
+      provider: TEST_PROVIDER,
+      model,
+      estimatedTokens: 10000,
+      toolsPresent: false,
+      usage: { prompt_tokens: 16000 },
+    });
+  const probe = await prepareGatewayRollover({
+    body,
+    provider: TEST_PROVIDER,
+    model,
+    principalId: "calibration-test",
+    modelContextLimit: limit,
+    requestMaxTokens: 0,
+    inputCap: null,
+    estimateTokens: (v) => estimateCompressionTokens(v as object),
+    config: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 90 },
+  });
+  assert.ok(estimateCompressionTokens(body) < probe.trigger);
+  assert.ok(estimateCalibratedFinalInputTokens(body, TEST_PROVIDER, model) > probe.trigger);
+  assert.equal(probe.reason, "archived");
 });

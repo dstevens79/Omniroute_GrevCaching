@@ -49,6 +49,10 @@ function hashes(body: Body) {
     }
   return found;
 }
+// The trigger and dispatch must count exactly the same retrieval schema.
+export function withRetrievalTool(body: Body) {
+  return { ...body, tools: [...(Array.isArray(body.tools) ? body.tools : []), tool] };
+}
 export function attachRetrieval(
   before: Body,
   after: Body,
@@ -73,7 +77,7 @@ export function attachRetrieval(
   };
   return {
     state,
-    body: { ...after, tools: [...(Array.isArray(after.tools) ? after.tools : []), tool] },
+    body: withRetrievalTool(after),
   };
 }
 export type GatewayRetrieval = NonNullable<ReturnType<typeof attachRetrieval>>["state"];

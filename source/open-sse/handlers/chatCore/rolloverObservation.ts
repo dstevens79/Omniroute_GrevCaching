@@ -160,16 +160,35 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
     !!last &&
     last.markers.length <= markers.length &&
     last.markers.every((m, i) => m === markers[i]);
-  const sizes = extendsLast ? [...last.sizes] : [];
-  const added = markers.length - (extendsLast ? last.markers.length : 0);
+  // A front trim can hide the first tags for one request. Only carry the
+  // original boundaries forward if every visible hash matches the exact suffix.
+  // Never put a missing tag back into the prompt or count it as currently visible.
+  const gap = last ? last.markers.length - markers.length : 0;
+  const missing =
+    last && gap > 0 && markers.length > 0 && markers.every((m, i) => m === last.markers[gap + i])
+      ? gap
+      : 0;
+  const sizes = last && (extendsLast || missing) ? [...last.sizes] : [];
+  const added = missing ? 0 : markers.length - (extendsLast ? last.markers.length : 0);
   if (added) sizes.push(added);
   if (weights.length) weights[0] += instruction;
-  let offset = 0;
-  const rolloverGroups = sizes.map((n) =>
-    weights.slice(offset, (offset += n)).reduce((a, b) => a + b, 0)
-  );
-  const priorWindow = last && !last.waiting && extendsLast && !added ? last.window : null;
-  const state: Previous = { markers, sizes, window: null, waiting: true, overlap: !!last?.waiting };
+  let offset = -missing;
+  const rolloverGroups: number[] = [];
+  for (const n of sizes) {
+    const start = Math.max(0, offset);
+    offset += n;
+    if (offset > start)
+      rolloverGroups.push(weights.slice(start, offset).reduce((a, b) => a + b, 0));
+  }
+  const comparable = last && !last.waiting && (extendsLast || missing) && !added;
+  const priorWindow = comparable ? last.window : null;
+  const state: Previous = {
+    markers: last && missing ? last.markers : markers,
+    sizes,
+    window: null,
+    waiting: true,
+    overlap: !!last?.waiting,
+  };
   if (key) {
     histories.delete(key);
     histories.set(key, state);

@@ -1986,6 +1986,7 @@ async function handleChatCoreInner({
         const started = performance.now();
         const prepared = await prepareGatewayRollover({
           body, config: compressionSettings.contextRollover, provider, model: effectiveModel,
+          session: conversationId || explicitSessionIdHeader || sessionAffinityKey || undefined,
           principalId: String(ownerId), modelContextLimit: target.enforced ? target.limit : null,
           requestMaxTokens: forwardedOutputLimit(body, {
             targetFormat, modelSupportsMaxTokens: supportsMaxTokens({ provider, model }), provider,
@@ -1995,6 +1996,9 @@ async function handleChatCoreInner({
         rolloverDuration = Math.round(performance.now() - started);
         preparedRollover = prepared.rollover;
         contextRolloverActive = !!preparedRollover;
+        // GrevCaching owns whole turns from the first budgeted request. Generic
+        // trimming can delete a CCR tag or a client turn. Keep the final cap enforced.
+        if (prepared.trigger > 0) reactiveContextCompactionEnabled = false;
         gatewayRetrieval = preparedRollover?.state;
         triggerTokens = prepared.trigger;
         rolloverReason = prepared.reason;

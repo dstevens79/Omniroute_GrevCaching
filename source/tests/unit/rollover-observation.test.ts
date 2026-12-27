@@ -155,3 +155,31 @@ test("rebuilds count the replacement window once, even with no prior window", ()
   assert.equal(reuse({ ...next, compacted: true, cache: 0 })?.reread, 22425);
   assert.equal(reuse({ ...next, prompt: 20000, cache: 0 })?.reread, 20000);
 });
+
+test("a transient front trim preserves surviving groups and restores the same tag boundaries", () => {
+  const request = (refs: string[]) => {
+    const turn = startWindow(
+      ["trim-test"],
+      {
+        messages: refs.map((hash) => ({
+          role: "assistant",
+          content: "[CCR retrieve hash=" + hash + " chars=800]",
+        })),
+      },
+      () => 10
+    );
+    turn.finish({ ...row, prompt: 100, completion: 1 });
+    return turn.snapshot;
+  };
+  request(["a", "b"]);
+  request(["a", "b", "c", "d"]);
+  const trimmed = request(["b", "c", "d"]);
+  assert.equal(trimmed.newReferences, 0);
+  assert.deepEqual(trimmed.rolloverGroups, [10, 20]);
+  assert.equal(trimmed.originalChars, 2400);
+  assert.deepEqual(request(["c", "d"]).rolloverGroups, [20]);
+  const restored = request(["a", "b", "c", "d", "e"]);
+  assert.equal(restored.newReferences, 1);
+  assert.deepEqual(restored.rolloverGroups, [20, 20, 10]);
+  assert.deepEqual(request(["other", "d"]).rolloverGroups, [20]);
+});

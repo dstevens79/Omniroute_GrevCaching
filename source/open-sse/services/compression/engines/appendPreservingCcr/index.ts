@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { rolloverInputBudget } from "../../contextRollover/inputBudget.ts";
 import { ROLLOVER_REPLACEMENT, responseInputIndex } from "../../bodyAdapter.ts";
 import { createCompressionStats, estimateCompressionTokens } from "../../stats.ts";
@@ -244,7 +245,8 @@ function readBoundedInteger(value: unknown, fallback: number, min: number, max: 
 function resolveArchiveBoundary(
   body: Record<string, unknown>,
   messages: MessageLike[],
-  options?: CompressionEngineApplyOptions
+  options?: CompressionEngineApplyOptions,
+  archived = false
 ): number {
   const inputBudget = rolloverInputBudget(options?.modelContextLimit, options?.requestMaxTokens);
   if (inputBudget === null) return 0;
@@ -266,7 +268,12 @@ function resolveArchiveBoundary(
     1,
     100
   );
-  if (estimateCompressionTokens(body) < (inputBudget * triggerPercent) / 100) {
+  const measure = options?.stepConfig?.measureWindow;
+  const projectedTokens =
+    options?.stepConfig?.archivePermission === archivePermission && typeof measure === "function"
+      ? measure(body, archived)
+      : estimateCompressionTokens(body);
+  if (projectedTokens < (inputBudget * triggerPercent) / 100) {
     return 0;
   }
 
@@ -359,6 +366,90 @@ function validateConfig(config: Record<string, unknown>): EngineValidationResult
 // rollover handler supplies this in-process token after checking privacy and tools.
 export const archivePermission = Symbol("rollover permission");
 
+// Store only a position and fingerprints. Rebuild references from the authenticated
+// request, never grant retrieval rights from a prior request or keep its messages.
+type Cut = { count: number; digest: string };
+const cuts = new Map<string, Cut>();
+function digestPrefix(messages: MessageLike[], count: number) {
+  const hash = createHash("sha256");
+  for (let i = 0; i < count; i++) hash.update(JSON.stringify(messages[i])).update("\n");
+  return hash.digest("hex");
+}
+
+function materialize(
+  messages: MessageLike[],
+  boundary: number,
+  options?: CompressionEngineApplyOptions
+) {
+  const candidates = messages.slice(0, boundary) as MessageLike[];
+  const minArchiveChars = readBoundedInteger(
+    options?.stepConfig?.["minArchiveChars"],
+    DEFAULT_APPEND_PRESERVING_CCR_CONFIG.minArchiveChars,
+    1,
+    1_000_000
+  );
+  const maxArchiveSectionChars = readBoundedInteger(
+    options?.stepConfig?.["maxArchiveSectionChars"],
+    DEFAULT_APPEND_PRESERVING_CCR_CONFIG.maxArchiveSectionChars,
+    1_000,
+    1_000_000
+  );
+  const markersByStart = new Map<number, { count: number; markers: MessageLike[] }>();
+  for (const { start, unit } of buildArchiveUnits(candidates)) {
+    const { text: archivedText, preview } = encodeArchiveUnit(unit);
+    if (archivedText.length < minArchiveChars) continue;
+    // Special messages are atomic: never split a tool call from its result or
+    // split a structured message into fragments that cannot be parsed.
+    const sections =
+      unit.kind === "special"
+        ? [archivedText]
+        : splitArchiveSections(archivedText, maxArchiveSectionChars);
+    const markers: MessageLike[] = [];
+    for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+      const section = sections[sectionIndex];
+      const stored = tryStoreBlock(section, options?.principalId, {
+        source: "compression",
+        contentType:
+          unit.kind === "special"
+            ? "application/json; purpose=append-preserving-message-block"
+            : "text/plain; purpose=append-preserving-history-section",
+      });
+      if (!stored.stored) continue;
+      const sectionLabel =
+        sections.length > 1 ? `Section ${sectionIndex + 1}/${sections.length}. ` : "";
+      const sectionPreviewText = sections.length > 1 ? sectionPreview(section) : preview;
+      const detail = `\n${sectionLabel}Preview: ${sectionPreviewText}`;
+      const source = responseInputIndex(unit.messages[0]);
+      markers.push({
+        ...(source === undefined
+          ? {}
+          : { [ROLLOVER_REPLACEMENT]: { start: source, count: unit.messages.length } }),
+        role: "assistant",
+        content: `${buildArchiveMarker(stored.hash, section.length)}${detail}`,
+      });
+    }
+    // Never replace an exchange partially: an omitted section would make the
+    // ordered archive lossy even though the remaining markers are valid.
+    if (markers.length === sections.length) {
+      markersByStart.set(start, { count: unit.messages.length, markers });
+    }
+  }
+  if (!markersByStart.size) return null;
+
+  const newMessages: MessageLike[] = [];
+  for (let index = 0; index < messages.length; index++) {
+    const replacement = markersByStart.get(index);
+    if (replacement) {
+      newMessages.push(...replacement.markers);
+      index += replacement.count - 1;
+      continue;
+    }
+    newMessages.push(messages[index] as MessageLike);
+  }
+
+  return injectRolloverInstruction(newMessages);
+}
+
 export const appendPreservingCcrEngine: CompressionEngine = {
   id: ENGINE_ID,
   name: "Append-Preserving CCR",
@@ -384,83 +475,60 @@ export const appendPreservingCcrEngine: CompressionEngine = {
     const messages = body["messages"];
     if (!Array.isArray(messages)) return { body, compressed: false, stats: null };
 
-    let boundary = resolveArchiveBoundary(body, messages as MessageLike[], options);
-    const allUnits = buildArchiveUnits(messages as MessageLike[]);
-    for (const { start, unit } of allUnits) {
-      const end = start + unit.messages.length;
-      if (start < boundary && boundary < end) {
-        // Never split an exchange or a tool-call/result chain across archive/live.
-        boundary = start;
-        break;
+    const config = options?.stepConfig;
+    const scope =
+      config?.archivePermission === archivePermission && typeof config.rolloverScope === "string"
+        ? createHash("sha256")
+            .update(
+              JSON.stringify([
+                config.rolloverScope,
+                config.minArchiveChars,
+                config.maxArchiveSectionChars,
+              ])
+            )
+            .digest("hex")
+        : undefined;
+    const previous = scope ? cuts.get(scope) : undefined;
+    let frozen = 0;
+    let projected: MessageLike[] | null = null;
+    if (
+      previous &&
+      previous.count < messages.length &&
+      messages[previous.count]?.role === "user" &&
+      digestPrefix(messages, previous.count) === previous.digest
+    ) {
+      frozen = previous.count;
+      projected = materialize(messages, frozen, options);
+      if (!projected) frozen = 0;
+    }
+    // Check the actual compacted prompt. Compute the whole-turn tail from the
+    // original transcript so the cut remains in the client's coordinate system.
+    const effective = projected ? { ...body, messages: projected } : body;
+    let boundary = resolveArchiveBoundary(effective, messages, options, !!projected);
+    if (boundary > frozen) {
+      for (const { start, unit } of buildArchiveUnits(messages)) {
+        if (start < boundary && boundary < start + unit.messages.length) {
+          boundary = start;
+          break;
+        }
       }
     }
-    const candidates = messages.slice(0, boundary) as MessageLike[];
-    const minArchiveChars = readBoundedInteger(
-      options?.stepConfig?.["minArchiveChars"],
-      DEFAULT_APPEND_PRESERVING_CCR_CONFIG.minArchiveChars,
-      1,
-      1_000_000
-    );
-    const maxArchiveSectionChars = readBoundedInteger(
-      options?.stepConfig?.["maxArchiveSectionChars"],
-      DEFAULT_APPEND_PRESERVING_CCR_CONFIG.maxArchiveSectionChars,
-      1_000,
-      1_000_000
-    );
-    const markersByStart = new Map<number, { count: number; markers: MessageLike[] }>();
-    for (const { start, unit } of buildArchiveUnits(candidates)) {
-      const { text: archivedText, preview } = encodeArchiveUnit(unit);
-      if (archivedText.length < minArchiveChars) continue;
-      // Special messages are atomic: never split a tool call from its result or
-      // split a structured message into fragments that cannot be parsed.
-      const sections =
-        unit.kind === "special"
-          ? [archivedText]
-          : splitArchiveSections(archivedText, maxArchiveSectionChars);
-      const markers: MessageLike[] = [];
-      for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
-        const section = sections[sectionIndex];
-        const stored = tryStoreBlock(section, options?.principalId, {
-          source: "compression",
-          contentType:
-            unit.kind === "special"
-              ? "application/json; purpose=append-preserving-message-block"
-              : "text/plain; purpose=append-preserving-history-section",
-        });
-        if (!stored.stored) continue;
-        const sectionLabel =
-          sections.length > 1 ? `Section ${sectionIndex + 1}/${sections.length}. ` : "";
-        const sectionPreviewText = sections.length > 1 ? sectionPreview(section) : preview;
-        const detail = `\n${sectionLabel}Preview: ${sectionPreviewText}`;
-        const source = responseInputIndex(unit.messages[0]);
-        markers.push({
-          ...(source === undefined
-            ? {}
-            : { [ROLLOVER_REPLACEMENT]: { start: source, count: unit.messages.length } }),
-          role: "assistant",
-          content: `${buildArchiveMarker(stored.hash, section.length)}${detail}`,
-        });
+    if (boundary > frozen) {
+      const updated = materialize(messages, boundary, options);
+      if (updated) {
+        projected = updated;
+        if (scope) {
+          cuts.delete(scope);
+          cuts.set(scope, { count: boundary, digest: digestPrefix(messages, boundary) });
+          if (cuts.size > 512) cuts.delete(cuts.keys().next().value!);
+        }
       }
-      // Never replace an exchange partially: an omitted section would make the
-      // ordered archive lossy even though the remaining markers are valid.
-      if (markers.length === sections.length) {
-        markersByStart.set(start, { count: unit.messages.length, markers });
-      }
+    } else if (scope && previous && frozen) {
+      cuts.delete(scope);
+      cuts.set(scope, previous);
     }
-    if (markersByStart.size === 0) return { body, compressed: false, stats: null };
-
-    const newMessages: MessageLike[] = [];
-    for (let index = 0; index < messages.length; index++) {
-      const replacement = markersByStart.get(index);
-      if (replacement) {
-        newMessages.push(...replacement.markers);
-        index += replacement.count - 1;
-        continue;
-      }
-      newMessages.push(messages[index] as MessageLike);
-    }
-
-    const newBody = { ...body, messages: injectRolloverInstruction(newMessages) };
+    if (!projected) return { body, compressed: false, stats: null };
+    const newBody = { ...body, messages: projected };
     return {
       body: newBody,
       compressed: true,
