@@ -17,6 +17,7 @@
   "open-sse/services/compression/contextRollover/currentPrompt.ts": null,
   "open-sse/services/compression/contextRollover/inputBudget.ts": null,
   "open-sse/services/compression/contextRollover/scope.ts": null,
+  "open-sse/services/compression/engines/appendPreservingCcr/keywordIndex.ts": null,
   "open-sse/services/compression/engines/appendPreservingCcr/packedIndex.ts": null,
   "open-sse/services/compression/engines/appendPreservingCcr/index.ts": null,
   "open-sse/services/compression/engines/index.ts": "1f398a4e26d7368235f6878887fd9029ef93900a81e652315ef370e2c6916efb",

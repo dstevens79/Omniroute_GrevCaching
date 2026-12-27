@@ -1,3 +1,4 @@
+import { indexReference } from "./keywordIndex.ts";
 import { PACK_AFTER, PACK_HEADER, indexLine } from "./packedIndex.ts";
 import { createHash } from "node:crypto";
 import { rolloverInputBudget } from "../../contextRollover/inputBudget.ts";
@@ -248,7 +249,7 @@ function resolveArchiveBoundary(
   body: Record<string, unknown>,
   messages: MessageLike[],
   options?: CompressionEngineApplyOptions,
-  archived = false
+  frozen = 0
 ): number {
   const inputBudget = rolloverInputBudget(options?.modelContextLimit, options?.requestMaxTokens);
   if (inputBudget === null) return 0;
@@ -273,7 +274,7 @@ function resolveArchiveBoundary(
   const measure = options?.stepConfig?.measureWindow;
   const projectedTokens =
     options?.stepConfig?.archivePermission === archivePermission && typeof measure === "function"
-      ? measure(body, archived)
+      ? measure(body, frozen > 0)
       : estimateCompressionTokens(body);
   if (projectedTokens < (inputBudget * triggerPercent) / 100) {
     return 0;
@@ -282,16 +283,47 @@ function resolveArchiveBoundary(
   const maxBoundary = Math.max(0, messages.length - minRetainedMessages);
   if (maxBoundary === 0) return 0;
 
-  const tailBudget = inputBudget * (preserveRecentPercent / 100);
-  let tailTokens = 0;
-  for (let index = messages.length - 1; index >= 0; index--) {
-    tailTokens += estimateCompressionTokens({ messages: [messages[index]] });
-    if (tailTokens < tailBudget) continue;
-    // Retain the crossing message and the whole user turn containing it. Count
-    // limits can push the cut further back, never past the current question.
-    let cut = Math.min(index, maxBoundary);
-    while (cut > 0 && messages[cut].role !== "user") cut--;
-    return cut;
+  // Standalone compression calls use the legacy total-window configuration.
+  // Only the gateway has the authenticated, frozen history boundary.
+  if (
+    options?.stepConfig?.archivePermission !== archivePermission ||
+    (!options.stepConfig.rolloverScope && typeof measure !== "function")
+  ) {
+    let tail = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      tail += estimateCompressionTokens({ messages: [messages[i]] });
+      if (tail < (inputBudget * preserveRecentPercent) / 100) continue;
+      let cut = Math.min(i, maxBoundary);
+      while (cut > 0 && messages[cut].role !== "user") cut--;
+      return cut;
+    }
+    return 0;
+  }
+
+  // The in-flight user request (including its tool chain) is protected,
+  // but cannot satisfy either the prior-history target or its message floor.
+  let current = messages.length - 1;
+  while (current >= frozen && messages[current].role !== "user") current--;
+  if (current <= frozen) return 0;
+  const costs: number[] = [];
+  let active = 0;
+  for (let i = frozen; i < current; i++) {
+    const m = messages[i];
+    if (!isArchivableMessage(m)) continue;
+    const tokens = estimateCompressionTokens({ messages: [m] });
+    costs[i - frozen] = tokens;
+    active += tokens;
+  }
+  // A cold replay can contain more than one physical window of raw history.
+  const target = Math.ceil((Math.min(active, inputBudget) * preserveRecentPercent) / 100);
+  let kept = 0,
+    count = 0;
+  for (let i = current - 1; i >= frozen; i--) {
+    const cost = costs[i - frozen];
+    if (!cost) continue;
+    kept += cost;
+    count++;
+    if (kept >= target && count >= minRetainedMessages && messages[i].role === "user") return i;
   }
   return 0;
 }
@@ -310,7 +342,7 @@ const SCHEMA: EngineConfigField[] = [
     key: "preserveRecentPercent",
     type: "number",
     label: "Direct tail percent",
-    description: "Keep this recent portion of the input context as direct messages.",
+    description: "Retain this share of prior active conversation, rounded up to whole turns.",
     defaultValue: 10,
     min: 1,
     max: 90,
@@ -370,8 +402,36 @@ export const archivePermission = Symbol("rollover permission");
 
 // Store only a position and fingerprints. Rebuild references from the authenticated
 // request, never grant retrieval rights from a prior request or keep its messages.
-type Cut = { count: number; digest: string; packedThrough: number; batches: number };
+type Cut = {
+  saturatedAt?: number;
+  count: number;
+  digest: string;
+  sealed: readonly number[];
+  batches: number;
+};
 const cuts = new Map<string, Cut>();
+// Memoize only final packed strings. Validate all source hashes and regenerate
+// permissions on every request. Entries are bounded and never a retrieval grant.
+const packedCache = new Map<string, string>();
+let packedChars = 0;
+function sealPack(markers: string[], owner: string | undefined) {
+  const digest = createHash("sha256").update(JSON.stringify(owner ?? null));
+  for (const marker of markers) digest.update(marker).update("\0");
+  const id = digest.digest("hex");
+  const cached = packedCache.get(id);
+  if (cached) return cached;
+  const content = PACK_HEADER + markers.map(indexLine).join("\n");
+  if (content.length <= 2_000_000) {
+    packedCache.set(id, content);
+    packedChars += content.length;
+    while (packedChars > 8_000_000 || packedCache.size > 512) {
+      const oldest = packedCache.keys().next().value!;
+      packedChars -= packedCache.get(oldest)!.length;
+      packedCache.delete(oldest);
+    }
+  }
+  return content;
+}
 function digestPrefix(messages: MessageLike[], count: number) {
   const hash = createHash("sha256");
   for (let i = 0; i < count; i++) hash.update(JSON.stringify(messages[i])).update("\n");
@@ -421,6 +481,12 @@ function materialize(
       const sectionLabel =
         sections.length > 1 ? `Section ${sectionIndex + 1}/${sections.length}. ` : "";
       const sectionPreviewText = sections.length > 1 ? sectionPreview(section) : preview;
+      if (
+        options?.principalId &&
+        options.stepConfig?.archivePermission === archivePermission &&
+        unit.kind === "exchange"
+      )
+        indexReference(options.principalId, stored.hash, section, sectionPreviewText);
       const detail = `\n${sectionLabel}Preview: ${sectionPreviewText}`;
       const source = responseInputIndex(unit.messages[0]);
       markers.push({
@@ -442,23 +508,29 @@ function materialize(
   // Count successful batches, never individual sections, retries or turns.
   const added = [...markersByStart.keys()].some((i) => i >= (previous?.count ?? 0));
   let batches = (previous?.batches ?? 0) + (added ? 1 : 0);
-  let packedThrough = previous?.packedThrough ?? 0;
+  let sealed = previous?.sealed ?? [];
   if (batches >= PACK_AFTER) {
-    packedThrough = boundary;
+    sealed = [...sealed, boundary];
     batches = 0;
   }
   const newMessages: MessageLike[] = [];
+  let group = 0;
   const lines: string[] = [];
   const flush = () => {
     if (!lines.length) return;
-    newMessages.push({ role: "assistant", content: PACK_HEADER + lines.join("\n") });
+    newMessages.push({ role: "assistant", content: sealPack(lines, options?.principalId) });
     lines.length = 0;
   };
   for (let index = 0; index < messages.length; index++) {
+    // Never extend a completed group with the next twelve batches.
+    while (group < sealed.length && index >= sealed[group]) {
+      flush();
+      group++;
+    }
     const replacement = markersByStart.get(index);
     if (replacement) {
-      if (index < packedThrough) {
-        for (const marker of replacement.markers) lines.push(indexLine(String(marker.content)));
+      if (group < sealed.length) {
+        for (const marker of replacement.markers) lines.push(String(marker.content));
       } else {
         flush();
         newMessages.push(...replacement.markers);
@@ -472,7 +544,7 @@ function materialize(
   }
 
   flush();
-  return { messages: injectRolloverInstruction(newMessages), packedThrough, batches };
+  return { messages: injectRolloverInstruction(newMessages), sealed, batches };
 }
 
 export const appendPreservingCcrEngine: CompressionEngine = {
@@ -514,6 +586,10 @@ export const appendPreservingCcrEngine: CompressionEngine = {
             .digest("hex")
         : undefined;
     const previous = scope ? cuts.get(scope) : undefined;
+    const guard =
+      config?.archivePermission === archivePermission && typeof config.checkHeadroom === "function"
+        ? config.checkHeadroom
+        : undefined;
     let frozen = 0;
     let projected: MessageLike[] | null = null;
     if (
@@ -529,7 +605,7 @@ export const appendPreservingCcrEngine: CompressionEngine = {
     // Check the actual compacted prompt. Compute the whole-turn tail from the
     // original transcript so the cut remains in the client's coordinate system.
     const effective = projected ? { ...body, messages: projected } : body;
-    let boundary = resolveArchiveBoundary(effective, messages, options, !!projected);
+    let boundary = resolveArchiveBoundary(effective, messages, options, frozen);
     if (boundary > frozen) {
       for (const { start, unit } of buildArchiveUnits(messages)) {
         if (start < boundary && boundary < start + unit.messages.length) {
@@ -538,18 +614,27 @@ export const appendPreservingCcrEngine: CompressionEngine = {
         }
       }
     }
-    if (boundary > frozen) {
+    // An actual post-cut receipt can reveal saturation even if the
+    // calibrated estimate missed it. Re-evaluate against the current budget.
+    const exhausted = frozen && previous?.saturatedAt && guard && !guard(previous.saturatedAt);
+    if (!exhausted && boundary > frozen) {
       const updated = materialize(messages, boundary, options, frozen ? previous : undefined);
       if (updated) {
         projected = updated.messages;
-        if (scope) {
-          cuts.delete(scope);
-          cuts.set(scope, {
-            count: boundary,
-            digest: digestPrefix(messages, boundary),
-            batches: updated.batches,
-            packedThrough: updated.packedThrough,
+        const cut: Cut = {
+          count: boundary,
+          digest: digestPrefix(messages, boundary),
+          batches: updated.batches,
+          sealed: updated.sealed,
+        };
+        const accepted =
+          !guard ||
+          guard({ ...body, messages: projected }, (tokens: number) => {
+            cut.saturatedAt = tokens;
           });
+        if (scope && accepted) {
+          cuts.delete(scope);
+          cuts.set(scope, cut);
           if (cuts.size > 512) cuts.delete(cuts.keys().next().value!);
         }
       }

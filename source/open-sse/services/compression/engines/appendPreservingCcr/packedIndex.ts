@@ -17,9 +17,7 @@ export function packedEntries(content: string) {
 // Only locally generated markers reach this function. Preserve section labels,
 // collapse whitespace and keep previews on one line so text cannot add a tag.
 export function indexLine(marker: string) {
-  const [tag, preview] = marker.split("\n", 2);
-  const text = preview.replace(/\s+/g, " ").trim();
-  const short =
-    text.length <= 156 ? text : text.slice(0, 155).replace(/[\uD800-\uDBFF]$/, "") + "\u2026";
-  return tag + " " + short;
+  // Packing removes message framing only. Keep every character of the original
+  // label and excerpt, including distinguishing details near the end.
+  return marker.replace(/[\r\n]+/g, " ");
 }

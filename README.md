@@ -5,7 +5,7 @@ GrevCaching does two things for OmniRoute conversations.
 1. **Preserves prior turns for 1:1 KV cache reuse.** With 50,000 tokens cached and 6,000 new tokens, the model only needs to process the new 6,000 if the server kept the cache. The dashboard shows how much it actually reused and reread.
 2. **Extends conversation history with CCR rollover.** At your chosen percentage of the input budget, GrevCaching replaces older exchanges with compact CCR tags. Recent messages stay in the window. The gateway gives the model a built-in tool to retrieve original text on demand.
 
-Local tests suggest **roughly 22× the usual conversation length** and **about 20 MB of cumulative text** with a 768K-token window. The live window stays at 768K tokens, and the in-memory archive holds up to 16 MiB per API key.
+The **22× history** and **20 MB of cumulative text at 768K tokens** figures are estimates. The live window stays at 768K. The in-memory archive holds up to 16 MiB per API key.
 
 ## Install or update
 
@@ -33,17 +33,17 @@ The installer checks compatibility and backs up affected files in `.grevcaching`
 2. For rollover, enable global compression, set **Default mode** to **Off** and disable other compressors. CCR tagging and retrieval are built in.
 3. In **OmniProxy → GrevCaching**, enable rollover. Start with **Trigger 90%**, **Keep recent 10%** and **Minimum messages 2**. Select **Apply settings**.
 
-## Turn boundaries
+## What changes at rollover
 
-GrevCaching recalculates the retained percentage for each request. When the cutoff lands inside a turn, the entire turn stays live, including the user’s question and its tool results. No-log requests and models that explicitly lack tool support skip rollover.
+With 25,000 tokens of prior active conversation, **Keep recent 10%** targets 2,500 tokens. GrevCaching keeps complete turns, adds the current request and leaves earlier tags in place. A rollover can cause a KV reread.
 
-If a model requests both an archive and a client tool, the client receives its own calls once. The model can request the archive again after the client returns results. Retrieval uses at most three additional model calls.
+Automatic retrieval can add **up to three extra upstream calls per request**. [See how retention, retrieval and reporting work](docs/context-rollover.md).
 
 ## Quick local test
 
 1. Use an OmniRoute API key with a tool-capable local model through OpenAI-compatible Chat Completions. Set an 8K context and confirm the dashboard shows it.
-2. Send two messages in one chat. Check **KV cache reuse** on the second turn if your server reports cached tokens.
-3. Temporarily set **Trigger** to **10%** and **Keep recent** to **1%**. Put a unique code halfway through 2,000 tokens of text. Ask for just “OK”, then send two short follow-ups.
-4. Once **Rollover space** grows, ask for the code. Verify the exact answer and a delivered **Gateway retrieval**. Restore your settings.
+2. Send two messages in one chat. Check **Running stats → KV cache** on the second turn if your server reports cached tokens.
+3. Temporarily set **Trigger** to **30%** and **Keep recent** to **1%**. Put a unique code halfway through 3,500 tokens of text. Ask for just “OK”, then send two short follow-ups.
+4. Once **Rollover space** grows, ask for the code. Verify the exact answer and an increase in **CCR retrieval → Delivered**. Restore your settings.
 
-![GrevCaching context window, KV reuse and turn history](docs/grevcaching-dashboard.png)
+[Earlier dashboard example](docs/grevcaching-dashboard.png)

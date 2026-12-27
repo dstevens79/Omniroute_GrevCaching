@@ -1,6 +1,13 @@
 "use client";
 import { useState, useEffect } from "react";
-import { Tags, Search, CircleCheck, CircleX } from "lucide-react";
+import {
+  Layers,
+  Database,
+  Cpu,
+  ChevronRight,
+  ChartColumn,
+  History as HistoryIcon,
+} from "lucide-react";
 import type { Sample } from "@/lib/db/rolloverReport";
 import { contextBar, reuse, totals } from "./rolloverMetrics";
 import styles from "./rollover.module.css";
@@ -70,90 +77,6 @@ function Status({ title }: { title: "Measured" | "Baseline" | "Unmeasured" }) {
   );
 }
 
-function CacheSummary({ rows }: { rows: Sample[] }) {
-  const stats = totals(rows);
-  const recent = rows.filter((s) => reuse(s)).slice(0, 5);
-  return (
-    <>
-      <div className={styles.top}>
-        <h3>KV cache reuse</h3>
-        <small>
-          {fmt(stats.count)} of {fmt(rows.length)} turns measured
-        </small>
-      </div>
-      <div className={styles.overview}>
-        <div className={styles.bars}>
-          <div className={styles.top}>
-            <h4>Recent windows</h4>
-            <small>
-              <i />
-              Reused <i />
-              Reread
-            </small>
-          </div>
-          {recent.length ? (
-            recent.map((s, i) => {
-              const t = reuse(s)!;
-              const detail =
-                keyOf(s) +
-                " · " +
-                new Date(s.at).toLocaleString() +
-                " · " +
-                fmt(t.reused) +
-                " reused · " +
-                fmt(t.reread) +
-                " reread · " +
-                (t.added == null ? "rebuilt window · " : fmt(t.added) + " new · ") +
-                fmt(t.processed) +
-                " processed";
-              return (
-                <div key={s.at + "-" + i} className={styles.barRow} title={detail}>
-                  <time>{clock(s.at)}</time>
-                  <div className={styles.reuseTrack} role="img" aria-label={detail}>
-                    <div style={{ width: t.rate + "%" }} />
-                  </div>
-                  <b className={reuseTone(t.rate)}>{percent(t.rate)}</b>
-                  <span>{fmt(t.prior)}</span>
-                </div>
-              );
-            })
-          ) : (
-            <p className={styles.blank}>
-              Waiting for two comparable turns with provider usage counts.
-            </p>
-          )}
-          <small>Newest first · window sizes in tokens</small>
-        </div>
-        <div className={styles.summary}>
-          <div>
-            <small>Weighted reuse</small>
-            <strong className={reuseTone(stats.rate)}>{percent(stats.rate)}</strong>
-          </div>
-          <div>
-            <small>Tokens saved</small>
-            <strong>{fmt(stats.count ? stats.reused : null)}</strong>
-            <span>of {fmt(stats.prior)} measured tokens</span>
-          </div>
-          <div>
-            <small>Tokens reread</small>
-            <strong>{fmt(stats.count ? stats.reread : null)}</strong>
-            <span>{percent(stats.rate == null ? null : 100 - stats.rate)} of measured tokens</span>
-          </div>
-        </div>
-      </div>
-      <details className={styles.explain}>
-        <summary>How reuse is measured</summary>
-        <p>
-          Weighted reuse divides all reused tokens by all measured tokens. Ordinary turns compare
-          against the previous prompt and reply, excluding new input. When the window rolls over,
-          compacts or shrinks, the rebuilt prompt counts instead. All uncached tokens in it count as
-          reread, including any new input. The provider does not separate those, so New shows a
-          dash.
-        </p>
-      </details>
-    </>
-  );
-}
 const clock = (at: number) =>
   new Date(at).toLocaleTimeString(undefined, {
     hour: "2-digit",
@@ -171,12 +94,6 @@ function History({ rows }: { rows: Sample[] }) {
   if (!rows.length) return null;
   return (
     <>
-      <div className={styles.top}>
-        <h3>Turn history</h3>
-        <small>
-          Latest {Math.min(rows.length, 20)} of {fmt(rows.length)} turns
-        </small>
-      </div>
       {Array.from(groups, ([key, group]) => {
         const columns = ["Time", "Active", "Reused", "Reread", "New", "Processed", "First token"];
         return (
@@ -278,101 +195,6 @@ function History({ rows }: { rows: Sample[] }) {
     </>
   );
 }
-function CcrHits({ sample, rows }: { sample: Sample; rows: Sample[] }) {
-  // Count calls in this chat, not references seen repeatedly in successive prompts.
-  let attempts = 0,
-    hits = 0;
-  for (const row of rows) {
-    if (row.outcome === "failed" || row.outcome === "unknown") continue;
-    attempts += row.gatewayAttempts ?? 0;
-    hits += row.gatewayDelivered ?? 0;
-  }
-  const rate = attempts ? (100 * hits) / attempts : null;
-  const pct = rate == null ? "—" : Number.isInteger(rate) ? rate + "%" : percent(rate);
-  const counts = [
-    {
-      label: "Tags",
-      value: sample.blocks,
-      Icon: Tags,
-      color: "var(--ccr-tags)",
-      hint: "References in the current prompt",
-    },
-    {
-      label: "Lookups",
-      value: attempts,
-      Icon: Search,
-      color: "var(--ccr-lookups)",
-      hint: "CCR calls processed for this chat in the selected period",
-    },
-    {
-      label: "Hits",
-      value: hits,
-      Icon: CircleCheck,
-      color: "var(--ccr-hit)",
-      hint: "Archive blocks delivered to the model",
-    },
-    {
-      label: "Misses",
-      value: attempts - hits,
-      Icon: CircleX,
-      color: "var(--ccr-miss)",
-      hint: "Lookups that returned no archive text",
-    },
-  ];
-  return (
-    <div className={styles.ccrPanel}>
-      <div
-        className={styles.ccrRate}
-        title="Hits divided by lookups in the selected period. A hit confirms delivery of archive text."
-      >
-        <svg
-          viewBox="0 0 52 52"
-          width="54"
-          height="54"
-          role="img"
-          aria-label={rate == null ? "No CCR lookups yet" : pct + " CCR hit rate"}
-        >
-          <circle
-            cx="26"
-            cy="26"
-            r="21"
-            fill="none"
-            stroke={rate == null ? "#94a3b842" : "var(--ccr-miss)"}
-            strokeWidth="6"
-          />
-          {hits > 0 && (
-            <circle
-              cx="26"
-              cy="26"
-              r="21"
-              fill="none"
-              stroke="var(--ccr-hit)"
-              strokeWidth="6"
-              pathLength="100"
-              strokeDasharray={String(rate) + " 100"}
-              transform="rotate(-90 26 26)"
-            />
-          )}
-        </svg>
-        <div>
-          <small>CCR hit rate</small>
-          <strong className={reuseTone(rate)}>{pct}</strong>
-        </div>
-      </div>
-      <div className={styles.ccrCounts}>
-        {counts.map(({ label, value, Icon, color, hint }) => (
-          <div key={label} title={hint}>
-            <small>
-              <Icon size={15} strokeWidth={2} color={color} aria-hidden="true" />
-              {label}
-            </small>
-            <strong>{fmt(value)}</strong>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
 const segmentColors = ["#36c6b3", "#65d8e4", "#5ad59c", "#a1e5cf"];
 function segmentColor(index: number) {
   return segmentColors[index % segmentColors.length];
@@ -406,6 +228,191 @@ function archiveSavings(s: Sample, rows: Sample[]) {
   return s.reclaimed;
 }
 
+// The API is newest first. Each window already represents its entire archive.
+// Only additive events (deliveries and KV work) are summed across turns.
+function archiveTotals(rows: Sample[], allChats: boolean) {
+  const chats = new Map<string, Sample[]>();
+  for (const row of rows) {
+    if (row.followup || (allChats && !row.chatKey)) continue;
+    const id = row.chatKey ?? "";
+    const group = chats.get(id);
+    if (group) group.push(row);
+    else chats.set(id, [row]);
+  }
+  let tags = 0,
+    footprint = 0,
+    saved = 0,
+    kept: number | null = null;
+  let known = chats.size > 0;
+  for (const group of chats.values()) {
+    const latest = group[0];
+    tags += latest.blocks;
+    if (!latest.blocks && !latest.rolloverGroups?.length) continue;
+    const size = contextBar(latest).rollover;
+    const gain = archiveSavings(latest, group);
+    if (!size || gain == null) known = false;
+    else {
+      footprint += size;
+      saved += gain;
+    }
+    if (!allChats) kept = latest.retainedAtCut ?? null;
+  }
+  const stored = known ? footprint + saved : null;
+  return {
+    tags: chats.size ? tags : null,
+    stored,
+    ratio: stored && footprint ? stored / footprint : null,
+    reduction: stored ? (100 * saved) / stored : null,
+    footprint: known ? footprint : null,
+    kept,
+  };
+}
+
+function RunningStats({
+  rows,
+  stats,
+  allChats,
+}: {
+  rows: Sample[];
+  stats: ReturnType<typeof totals>;
+  allChats: boolean;
+}) {
+  const archive = archiveTotals(rows, allChats);
+  let attempts = 0,
+    delivered = 0;
+  for (const s of rows) {
+    attempts += s.gatewayAttempts ?? 0;
+    delivered += s.gatewayDelivered ?? 0;
+  }
+  const rate = attempts ? (100 * delivered) / attempts : null;
+  const estimate = (value: number | null) =>
+    value == null ? "—" : (value ? "≈" : "") + fmt(value);
+  return (
+    <div className={styles.metrics}>
+      <section aria-label="CCR retrieval">
+        <h4>
+          <Layers aria-hidden="true" />
+          CCR retrieval
+        </h4>
+        <div
+          className={styles.hero}
+          title="Delivery confirms that archive text reached the model. Answer accuracy is measured separately."
+        >
+          <svg
+            width="48"
+            height="48"
+            viewBox="0 0 52 52"
+            role="img"
+            aria-label={rate == null ? "No CCR lookups yet" : percent(rate) + " CCR delivery rate"}
+          >
+            <circle
+              cx="26"
+              cy="26"
+              r="21"
+              fill="none"
+              stroke="currentColor"
+              opacity=".14"
+              strokeWidth="6"
+            />
+            {delivered > 0 && (
+              <circle
+                cx="26"
+                cy="26"
+                r="21"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="6"
+                pathLength="100"
+                strokeDasharray={String(rate) + " 100"}
+                transform="rotate(-90 26 26)"
+              />
+            )}
+          </svg>
+          <div>
+            <strong>{percent(rate)}</strong>
+            <small>Delivery rate</small>
+          </div>
+        </div>
+        <dl>
+          <div>
+            <dt>{allChats ? "Latest tags" : "Live tags"}</dt>
+            <dd>{fmt(archive.tags)}</dd>
+          </div>
+          <div>
+            <dt>Lookups</dt>
+            <dd>{fmt(attempts)}</dd>
+          </div>
+          <div title={fmt(attempts - delivered) + " missed lookups"}>
+            <dt>Delivered</dt>
+            <dd>{fmt(delivered)}</dd>
+          </div>
+        </dl>
+      </section>
+      <section aria-label="Archive compression">
+        <h4>
+          <Database aria-hidden="true" />
+          Archive compression
+        </h4>
+        <div
+          className={styles.hero}
+          title="Estimated original tokens represented by the current rollover references"
+        >
+          <div>
+            <strong>{estimate(archive.stored)}</strong>
+            <small>Original tokens stored</small>
+          </div>
+        </div>
+        <dl>
+          <div>
+            <dt>Compression</dt>
+            <dd>{archive.ratio == null ? "—" : archive.ratio.toFixed(1) + "×"}</dd>
+          </div>
+          <div>
+            <dt>Space saved</dt>
+            <dd>{percent(archive.reduction)}</dd>
+          </div>
+          <div
+            title={
+              allChats
+                ? "Tokens occupied by rollover references across identified chats"
+                : "Active tokens retained at the most recent rollover"
+            }
+          >
+            <dt>{allChats ? "Rollover footprint" : "Kept at last rollover"}</dt>
+            <dd>{estimate(allChats ? archive.footprint : archive.kept)}</dd>
+          </div>
+        </dl>
+      </section>
+      <section aria-label="KV cache">
+        <h4>
+          <Cpu aria-hidden="true" />
+          KV cache
+        </h4>
+        <div className={styles.hero}>
+          <div>
+            <strong className={reuseTone(stats.rate)}>{percent(stats.rate)}</strong>
+            <small>Weighted reuse</small>
+          </div>
+        </div>
+        <dl>
+          <div>
+            <dt>Measured tokens</dt>
+            <dd>{fmt(stats.count ? stats.prior : null)}</dd>
+          </div>
+          <div>
+            <dt>Tokens saved</dt>
+            <dd>{fmt(stats.count ? stats.reused : null)}</dd>
+          </div>
+          <div>
+            <dt>Tokens reread</dt>
+            <dd>{fmt(stats.count ? stats.reread : null)}</dd>
+          </div>
+        </dl>
+      </section>
+    </div>
+  );
+}
+
 function Gauge({
   sample: s,
   label = "Latest request",
@@ -418,7 +425,6 @@ function Gauge({
   const bar = contextBar(s);
   const saved = archiveSavings(s, rows);
   const limit = s.limit && s.limit > 0 ? s.limit : null;
-  const represented = saved != null && bar.rollover ? saved + bar.rollover : null;
   const effective = limit != null && saved != null ? limit + saved : null;
   const share = (tokens: number | null) =>
     limit && tokens != null ? <span>{percent((100 * tokens) / limit)}</span> : null;
@@ -468,7 +474,9 @@ function Gauge({
               className={styles.segment}
               style={{ width: g.width + "%", backgroundColor: segmentColor(i) }}
               title={
-                (i === 0 && s.packedReferences ? "Packed rollover " : "Rollover ") +
+                (i < (s.packedGroups ?? (s.packedReferences ? 1 : 0))
+                  ? "Packed rollover "
+                  : "Rollover ") +
                 (i + 1) +
                 " · ≈" +
                 fmt(g.tokens) +
@@ -500,7 +508,9 @@ function Gauge({
           {bar.groups.map((g, i) => (
             <li key={i}>
               <b style={{ backgroundColor: segmentColor(i) }}>
-                {i === 0 && s.packedReferences ? "Packed" : "R" + (i + 1)}
+                {i < (s.packedGroups ?? (s.packedReferences ? 1 : 0))
+                  ? "P" + (i + 1)
+                  : "R" + (i + 1)}
               </b>
               ≈{fmt(g.tokens)}
             </li>
@@ -518,20 +528,11 @@ function Gauge({
             {fmt(bar.rollover)}
             {share(bar.rollover)}
           </strong>
-          {represented != null && saved != null && (
-            <div
-              className={styles.stored}
-              title="Estimated original tokens represented by all CCR references"
-            >
-              <span>{"\u2248" + fmt(represented)} stored</span>
-              <span>{"\u2248" + fmt(saved)} saved</span>
-            </div>
-          )}
         </div>
         <div>
           <small>
             <b className={styles.used} />
-            Current active context
+            Active context
           </small>
           <strong>
             {bar.rollover ? "≈" : ""}
@@ -558,7 +559,6 @@ function Gauge({
           </strong>
         </div>
       </div>
-      {bar.rollover ? <CcrHits sample={s} rows={rows} /> : null}
       {s.compacted && <p className={styles.note}>Last-resort compaction attempted</p>}
     </div>
   );
@@ -590,17 +590,20 @@ export function ActiveChats({ samples, now }: { samples: Sample[]; now: number }
         return (
           <section className={styles.section} key={id} aria-label={label}>
             <Gauge sample={latest} label={label} rows={rows} />
-            <details>
-              <summary>KV reuse, turns and retrieval for this chat</summary>
-              <ReportBody samples={rows} detailsOnly />
-            </details>
+            <ReportBody samples={rows} detailsOnly />
           </section>
         );
       })}
-      <details className={styles.section}>
-        <summary>All turn history · includes older and unidentified requests</summary>
-        <ReportBody samples={samples} detailsOnly />
-      </details>
+      <section className={styles.section} aria-label="All chats">
+        <div className={styles.top}>
+          <h3>All chats</h3>
+          <small>
+            Includes older and unidentified turns. Archive totals use the latest window per
+            identified chat.
+          </small>
+        </div>
+        <ReportBody samples={samples} detailsOnly allChats />
+      </section>
     </>
   );
 }
@@ -608,9 +611,11 @@ export function ActiveChats({ samples, now }: { samples: Sample[]; now: number }
 export function ReportBody({
   samples,
   detailsOnly = false,
+  allChats = false,
 }: {
   samples: Sample[];
   detailsOnly?: boolean;
+  allChats?: boolean;
 }) {
   const [filter, setFilter] = useState("");
   const turns = samples.filter(
@@ -618,9 +623,7 @@ export function ReportBody({
   );
   const options = [...new Set(turns.map(keyOf))];
   const rows = filter ? turns.filter((s) => keyOf(s) === filter) : turns;
-  const tracked = rows.filter((s) => s.newReferences != null);
-  const created = tracked.reduce((sum, s) => sum + (s.newReferences ?? 0), 0);
-  const requests = rows.filter((s) => s.outcome === "fetch").length;
+  const stats = totals(rows);
   return (
     <>
       {(options.length > 1 || filter) && (
@@ -644,30 +647,34 @@ export function ReportBody({
           )}
         </>
       )}
-      <div className={styles.section}>
-        <CacheSummary rows={rows} />
-      </div>
-      <History rows={rows} />
-      <h3 className={styles.section}>Archive retrieval</h3>
-      <div className={styles.results}>
-        <div>
-          <small>New references observed</small>
-          <strong>{fmt(tracked.length ? created : null)}</strong>
-          <span>First appearances in tracked windows</span>
-        </div>
-        <div>
-          <small>Turns requesting retrieval</small>
-          <strong>{fmt(requests)}</strong>
-          <span>Model calls to the CCR tool</span>
-        </div>
-        <div>
-          <small>Gateway retrievals</small>
-          <strong>
-            {fmt(rows.reduce((n, s) => n + (s.gatewayDelivered ?? 0), 0))} /{" "}
-            {fmt(rows.reduce((n, s) => n + (s.gatewayAttempts ?? 0), 0))}
-          </strong>
-          <span>Delivered / requested</span>
-        </div>
+      <div className={styles.reports}>
+        <details>
+          <summary>
+            <ChevronRight size={18} aria-hidden="true" />
+            <ChartColumn size={19} aria-hidden="true" />
+            Running stats
+            <small>
+              {fmt(stats.count)} of {fmt(rows.length)} turns measured
+            </small>
+          </summary>
+          <RunningStats rows={rows} stats={stats} allChats={allChats} />
+        </details>
+        <details>
+          <summary>
+            <ChevronRight size={18} aria-hidden="true" />
+            <HistoryIcon size={19} aria-hidden="true" />
+            {allChats ? "All turn history" : "Turn history"}
+            <small>
+              {rows.length > 20 ? "Latest 20 of " : ""}
+              {fmt(rows.length)} {rows.length === 1 ? "turn" : "turns"}
+            </small>
+          </summary>
+          {rows.length ? (
+            <History rows={rows} />
+          ) : (
+            <div className={styles.blank}>No completed turns yet.</div>
+          )}
+        </details>
       </div>
     </>
   );
@@ -853,7 +860,7 @@ export default function RolloverReport({
               />
             </label>
             <label>
-              Minimum messages
+              Minimum prior messages
               <input
                 type="number"
                 name="min"
@@ -907,8 +914,9 @@ export default function RolloverReport({
           {manage && (
             <p className={styles.note}>
               Trigger sets when older turns can be archived. Keep recent reserves a share of the
-              input budget for direct messages. On compatible authenticated chat requests the
-              gateway supplies retrieval when history rolls over.
+              previous active conversation, rounded up to whole turns. The incoming turn is
+              separate. On compatible authenticated chat requests the gateway supplies retrieval
+              when history rolls over.
             </p>
           )}
           {!config.enabled && (

@@ -241,10 +241,14 @@ test("past the trigger, old history is archived into ordered CCR markers upstrea
   assert.ok(upstreamPayload, "expected an upstream dispatch");
   assert.match(upstreamText(), /\[CCR retrieve hash=[0-9a-f]{24} chars=\d+\]/);
   assert.match(upstreamText(), /\[CCR context rollover\]/);
-  assert.equal(
-    upstreamPayload.messages?.at(-1)?.content,
-    "What did we decide in turn 0?",
-    "the newest prompt stays direct"
+  const sent = upstreamPayload.messages ?? [];
+  const lastUser = sent.findLastIndex((m) => m.role === "user");
+  assert.equal(sent[lastUser]?.content, "What did we decide in turn 0?");
+  assert.ok(
+    sent.slice(lastUser + 1).some(
+      (m) => m.role === "tool" && String(m.content).includes("Turn 0 assistant reply:")
+    ),
+    "keyword retrieval appends the original exchange after the question"
   );
 });
 
@@ -415,13 +419,16 @@ test("streamed answer without cache counts stays unmeasured", async () => {
     defaultMode: "off",
     contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
   });
-  const result = await run(buildHistory(15), { stream: true });
+  const history = buildHistory(15);
+  history[history.length - 1].content = "Continue.";
+  const result = await run(history, { stream: true });
   assert.equal(result.success, true);
   const text = await result.response.text();
   assert.ok(text.includes("ok"));
   const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
   const samples = readRolloverReport("24h");
   assert.equal(samples[0].outcome, "direct");
+  assert.equal(samples[0].cache, null);
   assert.ok(samples[0].blocks > 0);
 });
 
@@ -706,7 +713,7 @@ test("GrevCaching off stops all new observations and archives without deleting s
   const settings = {
     ...DEFAULT_CONTEXT_ROLLOVER_CONFIG,
     enabled: true,
-    triggerPercent: 12,
+    triggerPercent: 25,
     preserveRecentPercent: 3,
   };
   await updateCompressionSettings({
@@ -1116,6 +1123,7 @@ test("full-history clients keep a fixed archive until the projected window trigg
     },
   });
   const history = buildHistory(19);
+  history[history.length - 1].content = "Continue.";
   const send = async (id: string) => {
     const result = await run(structuredClone(history), { conversationId: id });
     assert.equal(result.success, true);
@@ -1212,61 +1220,88 @@ test("an explicit chat session retains its cut and grouping when retry routing c
   assert.notEqual((await send("inferred-2", "separate-client")).chatKey, b.chatKey);
 });
 
-test("twelve full batches pack through the gateway and the next batch stays separate", async () => {
-  process.env[ENV_CONTEXT_LIMIT] = "16000";
-  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-  await updateCompressionSettings({
-    enabled: true,
-    defaultMode: "off",
-    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 90 },
-  });
-  const history: { role: string; content: string }[] = [];
-  let tags = 0;
-  for (let batch = 1; batch <= 13; batch++) {
-    for (let part = 0; part < 5; part++) {
-      if (history.length) history.push({ role: "assistant", content: "OK" });
-      history.push({
-        role: "user",
-        content:
-          "Chapter " +
-          batch +
-          " part " +
-          part +
-          " " +
-          "passage ".repeat(1800) +
-          "end-" +
-          batch +
-          "-" +
-          part,
+for (const limit of [16000, 17100, 19000])
+  test(
+    "twelve full batches pack once, respect the retrieval budget and leave batch 13 separate at " +
+      limit,
+    async () => {
+      process.env[ENV_CONTEXT_LIMIT] = String(limit);
+      const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
+      await updateCompressionSettings({
+        enabled: true,
+        defaultMode: "off",
+        contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 90 },
       });
-    }
-    gatewayTest = batch === 12;
-    try {
-      const result = await run(structuredClone(history), {
-        sessionHeader: "gateway-packed",
-        conversationId: "route-" + batch,
-        modelId: "pack-gateway-model",
-      });
-      assert.equal(result.success, true, String(result.error));
-      await result.response.text();
-      const sample = readRolloverReport("24h")[0];
-      assert.equal(sample.compacted, false);
-      assert.ok(sample.blocks > tags);
-      assert.equal(sample.newReferences, sample.blocks - tags);
-      assert.equal(sample.rolloverGroups?.length, batch < 12 ? batch : batch - 11);
-      if (batch === 12) {
-        assert.equal(sample.packedReferences, sample.blocks);
-        assert.equal(sample.gatewayDelivered, 1);
-        assert.ok(
-          upstreamPayload?.messages?.some(
-            (m) => m.role === "tool" && String(m.content).includes("end-1-0")
-          )
-        );
+      const history: { role: string; content: string }[] = [];
+      let tags = 0;
+      for (let batch = 1; batch <= 13; batch++) {
+        for (let part = 0; part < 5; part++) {
+          if (history.length) history.push({ role: "assistant", content: "OK" });
+          history.push({
+            role: "user",
+            content:
+              "Chapter " +
+              batch +
+              " part " +
+              part +
+              " " +
+              "passage ".repeat(1800) +
+              "end-" +
+              batch +
+              "-" +
+              part,
+          });
+        }
+        gatewayTest = batch === 12;
+        try {
+          const previousPayload = upstreamPayload;
+          const result = await run(structuredClone(history), {
+            sessionHeader: "gateway-packed-" + limit,
+            conversationId: "route-" + batch,
+            modelId: "pack-gateway-model",
+          });
+          if (!result.success && limit === 16000) {
+            assert.match(
+              String(result.error),
+              /GrevCaching context full after rollover.*stop at 13600, trigger 14400/
+            );
+            assert.equal(upstreamPayload, previousPayload);
+            const retry = await run(structuredClone(history), {
+              sessionHeader: "gateway-packed-" + limit,
+              conversationId: "retry",
+              modelId: "pack-gateway-model",
+            });
+            assert.equal(retry.success, false);
+            assert.equal(previousPayload, upstreamPayload);
+            return;
+          }
+          assert.equal(result.success, true, String(result.error));
+          await result.response.text();
+          const sample = readRolloverReport("24h")[0];
+          assert.equal(sample.compacted, false);
+          assert.ok(sample.blocks > tags);
+          assert.equal(sample.newReferences, sample.blocks - tags);
+          assert.equal(sample.rolloverGroups?.length, batch < 12 ? batch : batch - 11);
+          if (batch === 12) {
+            assert.equal(sample.packedReferences, sample.blocks);
+            // The complete 360-character previews, two intact recent turns and
+            // the requested passage together exceed the smaller input budget.
+            assert.equal(sample.gatewayAttempts, 1);
+            const value = upstreamPayload?.messages?.find((m) => m.role === "tool")?.content;
+            if (limit <= 17100) {
+              assert.equal(sample.gatewayDelivered, 0);
+              assert.match(String(value), /exceeds the remaining context budget/);
+            } else {
+              assert.equal(sample.gatewayDelivered, 1);
+              assert.match(String(value), /end-1-0/);
+            }
+          }
+          if (batch === 13) assert.equal(sample.packedReferences, tags);
+          tags = sample.blocks;
+          if (batch === 13 && limit === 16000) assert.fail("expected saturation");
+        } finally {
+          gatewayTest = false;
+        }
       }
-      if (batch === 13) assert.equal(sample.packedReferences, tags);
-      tags = sample.blocks;
-    } finally {
-      gatewayTest = false;
     }
-  }
-});
+  );

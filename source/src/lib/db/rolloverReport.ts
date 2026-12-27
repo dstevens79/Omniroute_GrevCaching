@@ -11,6 +11,8 @@ export type Snapshot = {
   blocks: number;
   rolloverGroups?: number[];
   packedReferences?: number;
+  packedGroups?: number;
+  retainedAtCut?: number;
   originalChars?: number;
   referenceChars?: number;
   newReferences?: number;

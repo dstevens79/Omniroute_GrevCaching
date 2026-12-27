@@ -4,12 +4,20 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { gzipSync } = require("node:zlib");
 process.chdir(path.resolve(__dirname, ".."));
-const version = "1.0.2",
+const version = "1.0.3",
   base = "3.8.56",
   files = {};
 for (const [file, original] of Object.entries(require("./base.json"))) {
   const text = fs.readFileSync("source/" + file, "utf8").replace(/\r\n/g, "\n");
   files[file] = { original, text };
+}
+for (const dir of ["open-sse", "src"]) {
+  const root = path.join("source", dir);
+  for (const name of fs.readdirSync(root, { recursive: true })) {
+    const file = dir + "/" + name.split(path.sep).join("/");
+    if (fs.statSync(path.join(root, name)).isFile() && !Object.hasOwn(files, file))
+      throw new Error("Missing installer manifest entry for " + file);
+  }
 }
 const data = gzipSync(JSON.stringify({ version, base, files }), {
   level: 9,

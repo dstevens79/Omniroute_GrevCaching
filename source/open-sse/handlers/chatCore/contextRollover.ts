@@ -86,6 +86,10 @@ export async function applyContextRollover(input: {
   config: ContextRolloverConfig;
   /** Gateway probes leave ordinary turns on the normal compression path. */
   requireArchive?: boolean;
+  checkHeadroom?: (
+    projected: Record<string, unknown> | number,
+    remember?: (tokens: number) => void
+  ) => boolean;
   session?: string;
   provider: string | null | undefined;
   model: string | null | undefined;
@@ -114,6 +118,7 @@ export async function applyContextRollover(input: {
       requestMaxTokens: input.requestMaxTokens,
       stepConfig: {
         archivePermission,
+        checkHeadroom: input.checkHeadroom,
         // Count the projected wire prompt, including the private tool once tags exist.
         // The raw transcript can be many times larger than the live context.
         measureWindow:
@@ -191,16 +196,51 @@ export async function prepareGatewayRollover(
     };
   const trigger = Math.ceil((budget * input.config.triggerPercent) / 100);
   // The output reservation has already been deducted. Pass a net window to the engine.
+  // Five percentage points of the net input window, not 5% of the trigger.
+  const ceiling = Math.ceil((budget * (input.config.triggerPercent - 5)) / 100);
+  let stopped: string | undefined;
+  let recordCut: ((tokens: number) => void) | undefined;
   const probe = await applyContextRollover({
     ...input,
     modelContextLimit: budget,
     requestMaxTokens: null,
     requireArchive: true,
+    checkHeadroom: (projected, remember) => {
+      if (ceiling <= 0) return true;
+      const tokens =
+        typeof projected === "number"
+          ? projected
+          : estimateCalibratedFinalInputTokens(
+              withRetrievalTool(projected),
+              input.provider,
+              input.model
+            );
+      if (tokens >= ceiling) {
+        stopped =
+          "GrevCaching context full after rollover (" +
+          tokens +
+          " input tokens, stop at " +
+          ceiling +
+          ", trigger " +
+          trigger +
+          "). No older tags were dropped. Start a new chat or increase the context window.";
+        return false;
+      }
+      if (remember)
+        recordCut = (actual) => {
+          if (actual >= ceiling) remember(actual);
+        };
+      return true;
+    },
   });
   const attached =
     probe.archiveStats &&
     attachRetrieval(input.body, probe.body, input.principalId, budget, input.estimateTokens);
   if (!attached) return { rollover: undefined, trigger, reason: "gateway-ready" };
+  attached.state.stopReason = stopped;
+  attached.state.recordCut = recordCut;
+  attached.state.measureWire = (candidate) =>
+    estimateCalibratedFinalInputTokens(candidate, input.provider, input.model);
   return {
     rollover: { ...probe, body: attached.body, state: attached.state },
     trigger,

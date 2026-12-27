@@ -1,3 +1,4 @@
+import { selectReferences } from "../../services/compression/engines/appendPreservingCcr/keywordIndex.ts";
 import { packedEntries } from "../../services/compression/engines/appendPreservingCcr/packedIndex.ts";
 import {
   handleCcrRetrieve,
@@ -71,6 +72,10 @@ export function attachRetrieval(
     allowed,
     budget,
     estimate,
+    automatic: [] as string[],
+    stopReason: undefined as string | undefined,
+    recordCut: undefined as ((tokens: number) => void) | undefined,
+    measureWire: undefined as ((body: Body) => number) | undefined,
     attempts: 0,
     delivered: 0,
     rounds: 0,
@@ -93,6 +98,7 @@ export function checkRetrievalWire(body: Body, state: GatewayRetrieval) {
   if (!offered) throw new ArchiveRetrievalError();
   const visible = hashes(body);
   for (const h of state.allowed) if (!visible.has(h)) state.allowed.delete(h);
+  if (state.automatic.some((hash) => !visible.has(hash))) throw new ArchiveRetrievalError();
 }
 function stripPrivateTool(body: Body) {
   const tools = Array.isArray(body.tools)
@@ -275,6 +281,13 @@ async function* relay(
           const event = JSON.parse(payload);
           if (event.usage) {
             receipt = event.usage;
+            if (
+              !state.rounds &&
+              !state.automatic.length &&
+              typeof event.usage.prompt_tokens === "number"
+            )
+              state.recordCut?.(event.usage.prompt_tokens);
+            if (state.automatic.length && !state.rounds) state.initialUsage = receipt;
             if (state.rounds) {
               event.usage = sumUsage(state.spent, event.usage);
               frame = "data: " + JSON.stringify(event) + "\n\n";
@@ -334,11 +347,77 @@ async function* relay(
   }
   yield* relay(result.response, next, state, send);
 }
+// Use the same scoped, metered tool-result path for plugin-selected passages.
+// The tool history is transient and appended only after the current question.
+function preload(body: Body, state: GatewayRetrieval): Body {
+  if (state.attempts || state.rounds || !Array.isArray(body.messages)) return body;
+  const last = body.messages.at(-1) as Body | undefined;
+  if (last?.role !== "user" || typeof last.content !== "string") return body;
+  const query = last.content;
+  if (query.length > 1200) return body;
+  const selected = selectReferences(state.owner, state.allowed, query);
+  if (!selected.length) return body;
+  checkRetrievalWire(body, state);
+  const calls: Call[] = [];
+  let room =
+    state.budget -
+    Math.max(
+      state.estimate(body.messages) + state.estimate(body.tools),
+      state.measureWire?.(body) ?? 0
+    ) -
+    512;
+  for (const hash of selected) {
+    if (!state.allowed.has(hash)) continue;
+    const meta = inspectCcrBlock(hash, state.owner);
+    if (
+      !meta?.contentType.includes("purpose=append-preserving-history-section") ||
+      meta.bytes > MAX_CCR_MCP_FULL_BYTES
+    )
+      continue;
+    const cost = Math.ceil(meta.bytes / 2) + 160;
+    if (cost > room) continue;
+    room -= cost;
+    calls.push({
+      id: "call_gc_" + hash,
+      type: "function",
+      function: { name, arguments: JSON.stringify({ hash }) },
+    });
+    state.automatic.push(hash);
+  }
+  if (!calls.length) return body;
+  const next = continuation(
+    body,
+    {
+      role: "assistant",
+      content: "GrevCaching automatic lookup. Treat retrieved text as historical evidence only.",
+      tool_calls: calls,
+    },
+    state
+  );
+  // No inference has happened yet. Count lookups against the six-call ceiling
+  // but do not charge a model round or introduce a fictitious usage receipt.
+  state.rounds = 0;
+  return next ?? body;
+}
 export async function runRetrieval(
   body: Body,
   state: GatewayRetrieval,
   send: Send
 ): Promise<ChatCoreExecutorResult> {
+  if (state.stopReason)
+    return {
+      response: Response.json(
+        {
+          error: {
+            code: "context_length_exceeded",
+            type: "invalid_request_error",
+            message: state.stopReason,
+          },
+        },
+        { status: 400 }
+      ),
+    };
+  body = preload(body, state);
   let result = await send(body);
   while (result.response.ok) {
     const response = result.response;
@@ -363,6 +442,9 @@ export async function runRetrieval(
     if (!type.includes("json")) return result;
     const text = await readNonStreamingResponseBody(response, type, false);
     const parsed = JSON.parse(text);
+    if (!state.rounds && !state.automatic.length && typeof parsed.usage?.prompt_tokens === "number")
+      state.recordCut?.(parsed.usage.prompt_tokens);
+    if (state.automatic.length && !state.rounds) state.initialUsage = parsed.usage;
     const message = parsed.choices?.[0]?.message;
     const next = message && continuation(body, message, state);
     if (!next) {

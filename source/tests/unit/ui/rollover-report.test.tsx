@@ -88,9 +88,9 @@ it("keeps ordinary KV measurements independent of archive reports", () => {
   expect(html).toContain("98.0%");
   expect(html).toContain("2.0%");
   expect(html).toContain("7,000");
-  expect(html).toContain("2 / 3");
-  expect(html.indexOf("Rollover space")).toBeLessThan(html.indexOf("Current active context"));
-  expect(html.indexOf("Current active context")).toBeLessThan(html.indexOf("Remaining free"));
+  expect(html).toContain("66.7% CCR delivery rate");
+  expect(html.indexOf("Rollover space")).toBeLessThan(html.indexOf("Active context"));
+  expect(html.indexOf("Active context")).toBeLessThan(html.indexOf("Remaining free"));
   expect(html).not.toContain("Retrieval tool missing");
   const history = renderToStaticMarkup(
     <ReportBody
@@ -154,6 +154,32 @@ it("keeps simultaneous same-model chats separate and expires idle gauges", () =>
   expect(html).toContain("Chat aaaa1111 · In progress");
   expect(html).not.toContain("Chat dddd4444");
   expect(html).not.toContain("Chat cccc3333");
+  const root = document.createElement("div");
+  root.innerHTML = html;
+  expect(root.textContent).not.toContain("How reuse is measured");
+  const folds = [...root.querySelectorAll("details")];
+  expect(folds).toHaveLength(6);
+  for (const scope of ["Chat aaaa1111 · In progress", "Chat bbbb2222", "All chats"]) {
+    const section = root.querySelector('section[aria-label="' + scope + '"]')!;
+    const [stats, history] = section.querySelectorAll("details");
+    expect(stats.parentElement).toBe(history.parentElement);
+    expect(stats.querySelector("summary")?.textContent).toContain("Running stats");
+    expect(stats.textContent).toContain("CCR retrieval");
+    expect(stats.textContent).toContain("Archive compression");
+    expect(stats.textContent).toContain("KV cache");
+    expect(stats.textContent).not.toContain("Recent windows");
+    expect(stats.querySelector("table")).toBeNull();
+    expect(history.querySelector("summary")?.textContent).toContain(
+      scope === "All chats" ? "All turn history" : "Turn history"
+    );
+    expect(history.querySelector("table")).toBeTruthy();
+    stats.querySelector("summary")!.click();
+    expect(folds.filter((d) => d.open)).toEqual([stats]);
+    history.querySelector("summary")!.click();
+    stats.querySelector("summary")!.click();
+    expect(folds.filter((d) => d.open)).toEqual([history]);
+    history.querySelector("summary")!.click();
+  }
 });
 
 it("shows live tags and call-weighted CCR delivery by chat, separate from KV hits", () => {
@@ -192,18 +218,14 @@ it("shows live tags and call-weighted CCR delivery by chat, separate from KV hit
     />
   );
   const chat = (id: string) => node.querySelector('section[aria-label="Chat ' + id + '"]')!;
-  expect(chat("one").querySelector('[aria-label="75% CCR hit rate"]')).toBeTruthy();
-  const stats = chat("one").querySelector('[aria-label="75% CCR hit rate"]')!.parentElement!
-    .nextElementSibling!;
-  expect([...stats.querySelectorAll("strong")].map((x) => x.textContent)).toEqual([
-    "27",
-    "4",
-    "3",
-    "1",
-  ]);
-  expect(chat("two").querySelector('[aria-label="0% CCR hit rate"]')).toBeTruthy();
+  expect(chat("one").querySelector('[aria-label="75.0% CCR delivery rate"]')).toBeTruthy();
+  const stats = chat("one").querySelector('[aria-label="CCR retrieval"]')!;
+  expect([...stats.querySelectorAll("dd")].map((x) => x.textContent)).toEqual(["27", "4", "3"]);
+  expect(chat("two").querySelector('[aria-label="0.0% CCR delivery rate"]')).toBeTruthy();
   expect(chat("three").querySelector('[aria-label="No CCR lookups yet"]')).toBeTruthy();
-  expect(chat("four").textContent).not.toContain("CCR hit rate");
+  const global = node.querySelector('section[aria-label="All chats"]')!;
+  expect(global.querySelector('[aria-label="50.0% CCR delivery rate"]')).toBeTruthy();
+  expect(global.textContent).toContain("Latest tags81");
   expect(node.querySelectorAll('ol[aria-label="Rollover footprints in tokens"]')).toHaveLength(0);
 });
 
@@ -219,6 +241,7 @@ it("uses cumulative net savings once across three rollovers and repeated request
     prompt: 46253,
     trigger: 58522,
     rolloverGroups: [2298, 1742, 2088],
+    retainedAtCut: 2495,
     originalChars: 567645,
     referenceChars: 22526,
     newReferences: 0,
@@ -241,8 +264,9 @@ it("uses cumulative net savings once across three rollovers and repeated request
     />
   );
   expect(html).toContain("203,566");
-  expect(html).toContain("\u2248144,158 stored");
-  expect(html).toContain("\u2248138,030 saved");
+  expect(html).toContain("≈144,158</strong>");
+  expect(html).toContain("≈2,495</dd>");
+  expect(html).not.toContain("\u2248138,030 saved");
   expect(html).toContain("3.11×");
   expect(html).toContain("144,158 original archived tokens + 40,125 active + 19,283 free");
   const before = renderToStaticMarkup(
@@ -254,20 +278,83 @@ it("uses cumulative net savings once across three rollovers and repeated request
 
 it("shows a zero-hit rollover as a reread in bars, history and weighted reuse", () => {
   const sample = {
-    at: 2, provider: "local", model: "test", limit: 65536, input: 22040, reclaimed: 30000,
-    blocks: 75, reason: "archived", trigger: 58522, compacted: false, followup: false,
-    outcome: "direct" as const, ttft: 9721, prompt: 22040, cache: 0,
-    priorWindow: null, newReferences: 12,
+    at: 2,
+    provider: "local",
+    model: "test",
+    limit: 65536,
+    input: 22040,
+    reclaimed: 30000,
+    blocks: 75,
+    reason: "archived",
+    trigger: 58522,
+    compacted: false,
+    followup: false,
+    outcome: "direct" as const,
+    ttft: 9721,
+    prompt: 22040,
+    cache: 0,
+    priorWindow: null,
+    newReferences: 12,
   };
   const root = document.createElement("div");
   root.innerHTML = renderToStaticMarkup(
-    <ReportBody samples={[sample, { ...sample, at: 1, newReferences: 0,
-      priorWindow: 22040, prompt: 23000, cache: 22040 }]} />
+    <ReportBody
+      samples={[
+        sample,
+        { ...sample, at: 1, newReferences: 0, priorWindow: 22040, prompt: 23000, cache: 22040 },
+      ]}
+    />
   );
-  expect(root.textContent).toContain("Weighted reuse50.0%");
+  expect(root.textContent).toContain("50.0%Weighted reuse");
   expect(root.textContent).toContain("Tokens reread22,040");
-  expect(root.querySelector('[role="img"][aria-label*="22,040 reread"]')).toBeTruthy();
+  expect(root.textContent).not.toContain("Recent windows");
   const row = root.querySelector("tbody tr")!;
   expect(row.querySelector('[data-label="Reread"]')?.textContent).toBe("22,040100.0%");
   expect(row.querySelector('[data-label="New"]')?.textContent).toBe("\u2014");
+});
+
+it("weights compression by footprint and counts each identified chat only once", () => {
+  const base = {
+    at: 10,
+    chatKey: "a",
+    provider: "local",
+    model: "qwen",
+    limit: 1000,
+    input: 500,
+    blocks: 3,
+    prompt: 500,
+    trigger: 900,
+    rolloverGroups: [20],
+    retainedAtCut: 10,
+    reclaimed: 380,
+    reason: "archived",
+    compacted: false,
+    followup: false,
+    outcome: "direct" as const,
+    ttft: 0,
+    cache: 100,
+  };
+  const root = document.createElement("div");
+  root.innerHTML = renderToStaticMarkup(
+    <ActiveChats
+      now={12}
+      samples={[
+        { ...base, at: 12, chatKey: "b", followup: true, reclaimed: 9000 },
+        { ...base, at: 11, chatKey: "b", rolloverGroups: [80], reclaimed: 720, retainedAtCut: 30 },
+        base,
+        { ...base, at: 9, reclaimed: 999 },
+        { ...base, at: 8, chatKey: undefined, reclaimed: 7000 },
+      ]}
+    />
+  );
+  const global = root.querySelector('section[aria-label="All chats"]')!;
+  const archive = global.querySelector('section[aria-label="Archive compression"]')!;
+  expect(archive.textContent).toContain("≈1,200Original tokens stored");
+  expect(archive.textContent).toContain("Compression12.0×");
+  expect(archive.textContent).toContain("Space saved91.7%");
+  expect(archive.textContent).toContain("Rollover footprint≈100");
+  expect(global.textContent).toContain("Latest tags6");
+  expect(root.querySelector('section[aria-label="Chat a"]')!.textContent).toContain(
+    "Compression20.0×"
+  );
 });

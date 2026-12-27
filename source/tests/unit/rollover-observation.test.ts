@@ -187,3 +187,43 @@ test("a transient front trim preserves surviving groups and restores the same ta
   assert.deepEqual(restored.rolloverGroups, [20, 20, 10]);
   assert.deepEqual(request(["other", "d"]).rolloverGroups, [20]);
 });
+
+test("history kept at rollover excludes new input and fixed overhead and stays fixed between cuts", () => {
+  const messages = [
+    { role: "system", content: "instructions" },
+    { role: "assistant", content: "[CCR retrieve hash=a chars=800]" },
+    { role: "user", content: "prior" },
+    { role: "assistant", content: "answer" },
+    { role: "user", content: "current" },
+  ];
+  const open = () => startWindow(["kept-count"], { messages }, () => 10);
+  const first = open();
+  assert.equal(first.snapshot.retainedAtCut, 20);
+  first.finish({ ...row, prompt: 100, completion: 1 });
+  messages.push({ role: "assistant", content: "done" }, { role: "user", content: "question" });
+  assert.equal(open().snapshot.retainedAtCut, 20);
+});
+
+test("CCR footprint uses the configured text counter for packed and individual markers, independent of the tail", () => {
+  const marker = "[CCR retrieve hash=aaaaaaaaaaaaaaaaaaaaaaaa chars=15000] Preview: dense 123456";
+  const messages = [
+    {role:"system",content:"[CCR context rollover] Rules"},
+    {role:"assistant",content:"[CCR packed index]\n"+marker},
+    {role:"assistant",content:marker.replace(/a{24}/,"b".repeat(24))},
+    {role:"user",content:"old"},
+    {role:"assistant",content:"reply"},
+    {role:"user",content:"next"}
+  ];
+  const count=(text:string)=>text.length;
+  const open=()=>startWindow(["dense-markers"],{messages},()=>1,count);
+  const cut=open();
+  const cost=messages.slice(0,3).reduce((n,m)=>n+m.content.length+5,0);
+  assert.equal(cut.snapshot.rolloverGroups.reduce((a,b)=>a+b,0),cost);
+  assert.equal(cut.snapshot.retainedAtCut,18);
+  cut.finish({...row,prompt:cost+27,completion:5});
+  messages.push({role:"assistant",content:"more"},{role:"user",content:"ask again"});
+  const next=open();
+  assert.deepEqual(next.snapshot.rolloverGroups,cut.snapshot.rolloverGroups);
+  assert.equal(next.snapshot.retainedAtCut,18);
+  assert.equal(contextBar({...row,...next.snapshot,prompt:cost+65}).active,65);
+});

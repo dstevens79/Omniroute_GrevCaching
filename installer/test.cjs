@@ -67,7 +67,16 @@ try {
   clean();
   run("check", /Compatible/);
   clean();
-  run("install", /installed/);
+  if (process.argv[3]) {
+    run("install", /installed/, 0, path.resolve(process.argv[3]));
+    run("update", /installed/);
+  } else {
+    run("install", /installed/);
+  }
+  for (const name of Object.keys(base)) {
+    const expected = fs.readFileSync(path.join(__dirname, "../source", name), "utf8");
+    assert.equal(read(name).toString().replace(/\r\n/g, "\n"), expected.replace(/\r\n/g, "\n"), name);
+  }
   assert.ok(read(target).includes("gatewayRetrieval"));
   assert.equal(read(".env").toString(), "sentinel");
   assert.equal(read("data/storage.sqlite").toString(), "sentinel");
@@ -80,13 +89,13 @@ try {
   const program = fs.readFileSync(installer, "utf8");
   const packed = program.match(/Buffer.from\("([0-9a-zA-Z+/=]{1000,})"/)[1];
   const data = JSON.parse(gunzipSync(Buffer.from(packed, "base64")));
-  data.version = "1.0.3";
+  data.version = "99.0.0";
   data.files[target].text += "\n// test upgrade\n";
   write(
     "new.cjs",
     program.replace(packed, gzipSync(JSON.stringify(data)).toString("base64")),
   );
-  run("update", /1.0.3 installed/, 0, file("new.cjs"));
+  run("update", /99\.0\.0 installed/, 0, file("new.cjs"));
   assert.ok(read(target).includes("test upgrade"));
   run("uninstall", /restored/, 0, file(".grevcaching/manage.cjs"));
   clean();

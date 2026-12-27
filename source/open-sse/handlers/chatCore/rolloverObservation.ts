@@ -3,6 +3,81 @@ import { createHash } from "node:crypto";
 
 import type { Decision, Result } from "@/lib/db/rolloverReport";
 
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+// Optional local Strata tokenizer for accounting only. Never derive a path from
+// a request. Unknown models and non-text messages keep the gateway estimator.
+type TextCount = (s: string) => number;
+let configured: { provider: string; model: string; count: TextCount } | null | undefined;
+function modelCounter(scope: unknown[] | null): TextCount | undefined {
+  if (!scope || !process.env.DATA_DIR) return;
+  if (configured === undefined) {
+    configured = null;
+    try {
+      const cfg = JSON.parse(
+        readFileSync(join(process.env.DATA_DIR, "grevcaching-tokenizer.json"), "utf8")
+      );
+      if (
+        typeof cfg.provider !== "string" ||
+        typeof cfg.model !== "string" ||
+        typeof cfg.directory !== "string"
+      )
+        return;
+      const read = (file: string) => readFileSync(join(cfg.directory, file), "utf8");
+      const spec = JSON.parse(read("tokenizer.json"));
+      if (spec.model !== "gpt2" || typeof spec.pre_pattern !== "string") return;
+      const vocab = JSON.parse(read("vocab.json"));
+      const merges = read("merges.txt")
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => line.split(" "));
+      if (merges.length !== spec.n_merges || Object.keys(vocab).length !== spec.vocab_size) return;
+      const { Tokenizer } = createRequire(import.meta.url)("@huggingface/tokenizers");
+      const tokenizer = new Tokenizer(
+        {
+          decoder: { type: "ByteLevel" },
+          normalizer: null,
+          post_processor: null,
+          added_tokens: [],
+          model: { type: "BPE", vocab, merges, ignore_merges: spec.ignore_merges === true },
+          pre_tokenizer: {
+            type: "Sequence",
+            pretokenizers: [
+              {
+                type: "Split",
+                pattern: { Regex: spec.pre_pattern },
+                behavior: "Isolated",
+                invert: false,
+              },
+              { type: "ByteLevel", add_prefix_space: false, use_regex: false },
+            ],
+          },
+        },
+        {}
+      );
+      const counts = new Map<string, number>();
+      configured = {
+        provider: cfg.provider,
+        model: cfg.model,
+        count: (s: string) => {
+          const digest = createHash("sha256").update(s).digest("hex");
+          const cached = counts.get(digest);
+          if (cached != null) return cached;
+          const n = tokenizer.encode(s).ids.length;
+          if (counts.size >= 4096) counts.delete(counts.keys().next().value!);
+          counts.set(digest, n);
+          return n;
+        },
+      };
+    } catch {
+      /* Optional configuration or tokenizer unavailable. */
+    }
+  }
+  if (configured && scope[1] === configured.provider && scope[2] === configured.model)
+    return configured.count;
+}
 type Obj = Record<string, unknown>;
 const record = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
 const list = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(record) : []);
@@ -132,6 +207,7 @@ export function observation(
 type Previous = {
   markers: string[];
   sizes: number[];
+  retainedAtCut?: number;
   window: number | null;
   waiting: boolean;
   overlap: boolean;
@@ -140,13 +216,32 @@ const histories = new Map<string, Previous>();
 export function resetWindowHistory() {
   histories.clear();
 }
-export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: unknown) => number) {
+export function startWindow(
+  scope: unknown[] | null,
+  body: Obj,
+  estimate: (v: unknown) => number,
+  count?: TextCount
+) {
   const key = scope ? createHash("sha256").update(JSON.stringify(scope)).digest("hex") : null;
   const last = key ? histories.get(key) : undefined;
+
+  const measure = (m: Obj) => {
+    count ??= modelCounter(scope);
+    if (count && typeof m.content === "string" && !m.tool_calls && !m.function_call) {
+      try {
+        // Approximate role and message delimiters separately from the text.
+        return count(m.content) + 5;
+      } catch {
+        /* A malformed input must not break the report. */
+      }
+    }
+    return estimate([m]);
+  };
   const markers: string[] = [],
     weights: number[] = [];
   let referenceChars = 0,
     packedReferences = 0;
+  const packedSizes: number[] = [];
   let originalChars = 0,
     instruction = 0;
   for (const m of list(body.messages ?? body.input)) {
@@ -157,18 +252,19 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
             .map((p) => p.text)
             .join("");
     if (m.role === "system" && c.startsWith("[CCR context rollover]")) {
-      instruction += estimate([m]);
+      instruction += measure(m);
       referenceChars += c.length;
     }
     const packed = m.role === "assistant" ? packedEntries(c) : [];
     if (packed.length) {
       referenceChars += c.length;
-      const cost = estimate([m]);
+      const cost = measure(m);
       for (const [i, entry] of packed.entries()) {
         markers.push(entry.hash);
         originalChars += entry.chars;
         weights.push(i === 0 ? cost : 0);
       }
+      packedSizes.push(packed.length);
       packedReferences += packed.length;
       continue;
     }
@@ -176,7 +272,7 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
     if (!match) continue;
     markers.push(match[1]);
     referenceChars += c.length;
-    weights.push(estimate([m]));
+    weights.push(measure(m));
     originalChars += Number(match[2]);
   }
   // Repeated markers are still present in the current prompt. Group only newly appended
@@ -204,7 +300,7 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
       if (size > remaining) tail.push(size - remaining);
       remaining = Math.max(0, remaining - size);
     }
-    sizes.splice(0, sizes.length, packedReferences, ...tail);
+    sizes.splice(0, sizes.length, ...packedSizes, ...tail);
   }
   if (weights.length) weights[0] += instruction;
   let offset = -missing;
@@ -217,7 +313,31 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
   }
   const comparable = last && !last.waiting && (extendsLast || missing) && !added;
   const priorWindow = comparable ? last.window : null;
+  // Use the direct messages themselves. The difference between provider
+  // usage and the tag estimate also includes tools, instructions and tokenization error.
+  let retainedAtCut = extendsLast || missing ? last?.retainedAtCut : undefined;
+  if (added) {
+    const messages = list(body.messages);
+    const current = messages.findLastIndex((m) => m.role === "user");
+    if (current >= 0) {
+      const history = messages
+        .slice(0, current)
+        .filter(
+          (m) =>
+            m.role !== "system" &&
+            m.role !== "developer" &&
+            !(
+              m.role === "assistant" &&
+              typeof m.content === "string" &&
+              (m.content.startsWith("[CCR retrieve hash=") ||
+                m.content.startsWith("[CCR packed index]"))
+            )
+        );
+      retainedAtCut = history.reduce((n, m) => n + measure(m), 0);
+    }
+  }
   const state: Previous = {
+    retainedAtCut,
     markers: last && missing ? last.markers : markers,
     sizes,
     window: null,
@@ -233,7 +353,8 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
     snapshot: {
       ...(key ? { chatKey: key.slice(0, 32) } : {}),
       rolloverGroups,
-      ...(packedReferences ? { packedReferences } : {}),
+      ...(retainedAtCut != null && markers.length ? { retainedAtCut } : {}),
+      ...(packedReferences ? { packedReferences, packedGroups: packedSizes.length } : {}),
       originalChars,
       referenceChars,
       newReferences: added,
