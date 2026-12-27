@@ -54,4 +54,4 @@ Automatic retrieval can add **up to three extra upstream calls per request**. [S
 3. Temporarily set **Trigger** to **30%** and **Keep recent** to **1%**. Put a unique code halfway through 3,500 tokens of text. Ask for just “OK”, then send two short follow-ups.
 4. Once **Rollover space** grows, ask for the code. Verify the exact answer and an increase in **CCR retrieval → Delivered**. Restore your settings.
 
-[Earlier dashboard example](docs/grevcaching-dashboard.png)
+![GrevCaching dashboard showing rollover space, CCR retrieval, archive compression, KV reuse and turn history](docs/grevcaching-dashboard.png)
