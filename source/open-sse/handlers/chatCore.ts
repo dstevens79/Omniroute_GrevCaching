@@ -1642,8 +1642,11 @@ async function handleChatCoreInner({
   const compressionSettingsResult = await resolveCompressionSettings(log);
   const grevCachingEnabled = !!compressionSettingsResult.settings && compressionSettingsResult.settings.grevCachingEnabled !== false;
   const grevKey = apiKeyInfo as { id?: string; compressionEnabled?: boolean } | null;
+  // A retry can fork the inferred conversation ID while the client keeps its session.
+  const grevSession = explicitSessionIdHeader ||
+    getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-session-id") || conversationId;
   const injectionResult = await grevPrefix(injectMemoryAndSkills, {
-    session: explicitSessionIdHeader || getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-session-id") || conversationId,
+    session: grevSession,
     principal: grevKey?.id,
     enabled: grevCachingEnabled && !noLogEnabled && grevKey?.compressionEnabled !== false &&
       !/^(true|1|yes)$/i.test(getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-omniroute-no-cache") ?? "") &&
@@ -1986,7 +1989,7 @@ async function handleChatCoreInner({
         const started = performance.now();
         const prepared = await prepareGatewayRollover({
           body, config: compressionSettings.contextRollover, provider, model: effectiveModel,
-          session: conversationId || explicitSessionIdHeader || sessionAffinityKey || undefined,
+          session: grevSession || sessionAffinityKey || undefined,
           principalId: String(ownerId), modelContextLimit: target.enforced ? target.limit : null,
           requestMaxTokens: forwardedOutputLimit(body, {
             targetFormat, modelSupportsMaxTokens: supportsMaxTokens({ provider, model }), provider,
@@ -2820,7 +2823,7 @@ async function handleChatCoreInner({
       if (resetGrevBaseline) { resetWindowHistory(); resetGrevBaseline = false; }
       const followup=priorFetch((clientRawRequest?.body??body) as Record<string,unknown>);
       const blocks=markerCount(body as Record<string,unknown>);
-      const identity=conversationId || explicitSessionIdHeader || sessionAffinityKey;
+      const identity=grevSession || sessionAffinityKey;
       const windowTrace=startWindow(identity ? [apiKeyInfo?.id,provider,effectiveModel,identity] : null,
         body as Record<string,unknown>,estimateTokens);
       beginSample(skillRequestId,{...windowTrace.snapshot,provider:provider??"",model:effectiveModel??"",

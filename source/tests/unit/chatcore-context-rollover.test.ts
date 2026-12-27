@@ -150,6 +150,7 @@ function run(
   messages: Array<{ role: string; content: string }>,
   {
     conversationId,
+    sessionHeader,
     keyEngines,
     authenticated = true,
     privacy,
@@ -162,6 +163,7 @@ function run(
     stream = false,
   }: {
     conversationId?: string;
+    sessionHeader?: string;
     authenticated?: boolean;
     privacy?: "key" | "header";
     modelId?: string;
@@ -175,6 +177,7 @@ function run(
   } = {}
 ) {
   const headers = new Headers({ accept: "application/json" });
+  if (sessionHeader) headers.set("X-Session-Id", sessionHeader);
   if (privacy === "header") headers.set("x-omniroute-no-log", "true");
   if (compressionHeader !== undefined) headers.set("x-omniroute-compression", compressionHeader);
   const body = {
@@ -1180,4 +1183,90 @@ test("calibrated pressure rolls over before the uncalibrated character threshold
   assert.ok(estimateCompressionTokens(body) < probe.trigger);
   assert.ok(estimateCalibratedFinalInputTokens(body, TEST_PROVIDER, model) > probe.trigger);
   assert.equal(probe.reason, "archived");
+});
+
+test("an explicit chat session retains its cut and grouping when retry routing changes", async () => {
+  process.env[ENV_CONTEXT_LIMIT] = "12000";
+  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
+  await updateCompressionSettings({
+    enabled: true,
+    defaultMode: "off",
+    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
+  });
+  const history = buildHistory(19);
+  async function send(conversationId: string, sessionHeader: string) {
+    const result = await run(structuredClone(history), { conversationId, sessionHeader });
+    assert.equal(result.success, true);
+    return readRolloverReport("24h")[0];
+  }
+  const a = await send("inferred-1", "shared-client");
+  assert.ok(a.blocks > 0);
+  history.push(
+    { role: "assistant", content: "OK" },
+    { role: "user", content: "repeat the last answer" }
+  );
+  const b = await send("inferred-2", "shared-client");
+  assert.equal(a.chatKey, b.chatKey);
+  assert.equal(b.newReferences, 0);
+  assert.deepEqual(a.rolloverGroups, b.rolloverGroups);
+  assert.notEqual((await send("inferred-2", "separate-client")).chatKey, b.chatKey);
+});
+
+test("twelve full batches pack through the gateway and the next batch stays separate", async () => {
+  process.env[ENV_CONTEXT_LIMIT] = "16000";
+  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
+  await updateCompressionSettings({
+    enabled: true,
+    defaultMode: "off",
+    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 90 },
+  });
+  const history: { role: string; content: string }[] = [];
+  let tags = 0;
+  for (let batch = 1; batch <= 13; batch++) {
+    for (let part = 0; part < 5; part++) {
+      if (history.length) history.push({ role: "assistant", content: "OK" });
+      history.push({
+        role: "user",
+        content:
+          "Chapter " +
+          batch +
+          " part " +
+          part +
+          " " +
+          "passage ".repeat(1800) +
+          "end-" +
+          batch +
+          "-" +
+          part,
+      });
+    }
+    gatewayTest = batch === 12;
+    try {
+      const result = await run(structuredClone(history), {
+        sessionHeader: "gateway-packed",
+        conversationId: "route-" + batch,
+        modelId: "pack-gateway-model",
+      });
+      assert.equal(result.success, true, String(result.error));
+      await result.response.text();
+      const sample = readRolloverReport("24h")[0];
+      assert.equal(sample.compacted, false);
+      assert.ok(sample.blocks > tags);
+      assert.equal(sample.newReferences, sample.blocks - tags);
+      assert.equal(sample.rolloverGroups?.length, batch < 12 ? batch : batch - 11);
+      if (batch === 12) {
+        assert.equal(sample.packedReferences, sample.blocks);
+        assert.equal(sample.gatewayDelivered, 1);
+        assert.ok(
+          upstreamPayload?.messages?.some(
+            (m) => m.role === "tool" && String(m.content).includes("end-1-0")
+          )
+        );
+      }
+      if (batch === 13) assert.equal(sample.packedReferences, tags);
+      tags = sample.blocks;
+    } finally {
+      gatewayTest = false;
+    }
+  }
 });
