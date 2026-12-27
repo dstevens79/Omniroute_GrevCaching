@@ -5,7 +5,15 @@ GrevCaching does two things for OmniRoute conversations.
 1. **Preserves prior turns for 1:1 KV cache reuse.** With 50,000 tokens cached and 6,000 new tokens, the model only needs to process the new 6,000 if the server kept the cache. The dashboard shows how much it actually reused and reread.
 2. **Extends conversation history with CCR rollover.** At your chosen percentage of the input budget, GrevCaching replaces older exchanges with compact CCR tags. Recent messages stay in the window. The gateway gives the model a built-in tool to retrieve original text on demand.
 
-The **22× history** and **20 MB of cumulative text at 768K tokens** figures are estimates. The live window stays at 768K. The in-memory archive holds up to 16 MiB per API key.
+In overnight Qwen4 35B tests, effective history averaged roughly **15×** the model window and reached **15.99×**. The live prompt still fits the original limit.
+
+| Model window | Estimated effective window | Multiplier |
+| ---: | ---: | ---: |
+| 65,536 | 1,048,217 | 15.99× |
+| 100,000 | 1,482,789 | 14.83× |
+| 262,144 | 4,151,340 | 15.84× |
+
+These dashboard snapshots measure represented history plus remaining space. They do not measure answer accuracy or guarantee a particular limit on another workload. The in-memory archive holds up to 16 MiB per API key.
 
 ## Install or update
 
