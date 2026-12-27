@@ -31,6 +31,7 @@ const reason: Record<string, string> = {
   "gateway-ready": "Gateway retrieval ready · no archive needed",
   inactive: "Rollover off",
   "no-limit": "Window unknown",
+  "no-input-budget": "Rollover skipped · output reservation leaves no input space",
   "opt-out": "Request opted out",
   excluded: "Model excluded",
   "prompt-only": "Prompt cleanup only",
