@@ -33,6 +33,12 @@ The installer checks compatibility and backs up affected files in `.grevcaching`
 2. For rollover, enable global compression, set **Default mode** to **Off** and disable other compressors. CCR tagging and retrieval are built in.
 3. In **OmniProxy → GrevCaching**, enable rollover. Start with **Trigger 90%**, **Keep recent 10%** and **Minimum messages 2**. Select **Apply settings**.
 
+## Turn boundaries
+
+GrevCaching recalculates the retained percentage for each request. When the cutoff lands inside a turn, the entire turn stays live, including the user’s question and its tool results. No-log requests and models that explicitly lack tool support skip rollover.
+
+If a model requests both an archive and a client tool, the client receives its own calls once. The model can request the archive again after the client returns results. Retrieval uses at most three additional model calls.
+
 ## Quick local test
 
 1. Use an OmniRoute API key with a tool-capable local model through OpenAI-compatible Chat Completions. Set an 8K context and confirm the dashboard shows it.

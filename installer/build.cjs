@@ -4,7 +4,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { gzipSync } = require("node:zlib");
 process.chdir(path.resolve(__dirname, ".."));
-const version = "1.0.0",
+const version = "1.0.1",
   base = "3.8.56",
   files = {};
 for (const [file, original] of Object.entries(require("./base.json"))) {

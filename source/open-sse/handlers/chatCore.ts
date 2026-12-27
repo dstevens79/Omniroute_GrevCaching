@@ -2031,9 +2031,10 @@ async function handleChatCoreInner({
       // Supply private retrieval only when this request creates an archive.
       const ownerId = (apiKeyInfo as {id?:string}|null)?.id;
       const inheritsPromptPlan = apiKeyInfo?.compressionEngines == null;
-      if (grevCachingEnabled && inheritsPromptPlan && compressionSettings?.contextRollover?.enabled &&
+      if (!noLogEnabled && grevCachingEnabled && inheritsPromptPlan && compressionSettings?.contextRollover?.enabled &&
           contextLimitEnforced && targetFormat===FORMATS.OPENAI && sourceFormat===FORMATS.OPENAI &&
-          eligibleChat(body,ownerId) && !getUnsupportedParams(provider,model).includes("tools") &&
+          eligibleChat(body,ownerId) && !getUnsupportedParams(provider, model).includes("tools") &&
+          getResolvedModelCapabilities({ provider, model: effectiveModel }).toolCalling !== false &&
           resolveContextRolloverActivation({settings:compressionSettings,provider,model:effectiveModel,
             compressionExcluded,apiKeyCompressionEnabled,compressionHeader,body,gatewayCapable:true})) {
         gatewayEligible=true;
@@ -2858,7 +2859,7 @@ async function handleChatCoreInner({
   }
   body = outputBudget.body;
   // Never compare an observed window with one from before a disabled interval.
-  if (!grevCachingEnabled) {
+  if (!grevCachingEnabled || noLogEnabled) {
     resetGrevBaseline = true;
   } else if (!noLogEnabled) {
     try {

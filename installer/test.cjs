@@ -80,13 +80,13 @@ try {
   const program = fs.readFileSync(installer, "utf8");
   const packed = program.match(/Buffer.from\("([0-9a-zA-Z+/=]{1000,})"/)[1];
   const data = JSON.parse(gunzipSync(Buffer.from(packed, "base64")));
-  data.version = "1.0.1";
+  data.version = "1.0.2";
   data.files[target].text += "\n// test upgrade\n";
   write(
     "new.cjs",
     program.replace(packed, gzipSync(JSON.stringify(data)).toString("base64")),
   );
-  run("update", /1.0.1 installed/, 0, file("new.cjs"));
+  run("update", /1.0.2 installed/, 0, file("new.cjs"));
   assert.ok(read(target).includes("test upgrade"));
   run("uninstall", /restored/, 0, file(".grevcaching/manage.cjs"));
   clean();

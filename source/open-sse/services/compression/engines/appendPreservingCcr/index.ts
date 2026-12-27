@@ -279,7 +279,12 @@ function resolveArchiveBoundary(
   let tailTokens = 0;
   for (let index = messages.length - 1; index >= 0; index--) {
     tailTokens += estimateCompressionTokens({ messages: [messages[index]] });
-    if (tailTokens > tailBudget) return Math.min(index + 1, maxBoundary);
+    if (tailTokens < tailBudget) continue;
+    // Retain the crossing message and the whole user turn containing it. Count
+    // limits can push the cut further back, never past the current question.
+    let cut = Math.min(index, maxBoundary);
+    while (cut > 0 && messages[cut].role !== "user") cut--;
+    return cut;
   }
   return 0;
 }
@@ -352,6 +357,10 @@ function validateConfig(config: Record<string, unknown>): EngineValidationResult
   return { valid: true, errors: [] };
 }
 
+// Generic compression plans cannot authorize persistence. Only the authenticated
+// rollover handler supplies this in-process token after checking privacy and tools.
+export const archivePermission = Symbol("rollover permission");
+
 export const appendPreservingCcrEngine: CompressionEngine = {
   id: ENGINE_ID,
   name: "Append-Preserving CCR",
@@ -372,7 +381,8 @@ export const appendPreservingCcrEngine: CompressionEngine = {
   },
 
   apply(body: Record<string, unknown>, options?: CompressionEngineApplyOptions): CompressionResult {
-    if (options?.config?.grevCachingEnabled === false) return { body, compressed: false, stats: null };
+    if (options?.config?.grevCachingEnabled === false)
+      return { body, compressed: false, stats: null };
     const messages = body["messages"];
     if (!Array.isArray(messages)) return { body, compressed: false, stats: null };
 
