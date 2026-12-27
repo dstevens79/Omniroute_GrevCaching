@@ -725,3 +725,32 @@ test("llama.cpp keeps replayed history ahead of per-turn memory without cache ma
     invalidateMemorySettingsCache();
   }
 });
+
+test("GrevCaching runs the real injector once and respects memory opt-out on the next request", async () => {
+  const { grevPrefix } = await import("../../open-sse/handlers/chatCore/grevPrefix.ts");
+  const { updateSettings } = await import("../../src/lib/db/settings.ts");
+  const { invalidateMemorySettingsCache } = await import("../../src/lib/memory/settings.ts");
+  await updateSettings({ memoryEnabled: true, memoryMaxTokens: 2000, skillsEnabled: true });
+  invalidateMemorySettingsCache();
+  const scope = { enabled: true, session: "test-session", principal: "test-key" };
+  const messages = [{ role: "user", content: "hello" }];
+  const request = {
+    memoryOwnerId: "test-key", provider: "llama-cpp", effectiveModel: "qwen",
+    sourceFormat: FORMATS.OPENAI, targetFormat: FORMATS.OPENAI,
+    backgroundReason: null, log: null,
+  };
+  let calls = 0;
+  const inject: typeof injectMemoryAndSkills = (input) => {
+    calls++;
+    return injectMemoryAndSkills(input);
+  };
+  const first = await grevPrefix(inject, scope, { ...request, body: { messages } });
+  assert.ok(first.builtinToolNames.length);
+  const body = { messages: [...messages, {role:"assistant",content:"Hi"}, {role:"user",content:"More"}] };
+  const second = await grevPrefix(inject, scope, { ...request, body });
+  assert.equal(calls, 1);
+  assert.deepEqual(second.body.tools, first.body.tools);
+  const excluded = await grevPrefix(inject, scope, { ...request, body, memoryOwnerId: null });
+  assert.equal(excluded.body.tools, undefined);
+  assert.equal(calls, 2);
+});

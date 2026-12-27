@@ -6,6 +6,7 @@ import { finalizeTranslatedRequest } from "./chatCore/translatedRequestFinalize.
 import { isPassiveCodex, adoptPassiveCodex } from "../services/tokenRefresh/passiveCodex.ts";
 import { isAntigravityRequestRefusal } from "../services/antigravity429Guard.ts";
 import { enforceResponsesToolHistory } from "../translator/helpers/responsesToolHistory.ts";
+import { grevPrefix } from "./chatCore/grevPrefix.ts";
 import {
   injectMemoryAndSkills,
   mergeInjectedFallbackOwnerNames,
@@ -1640,7 +1641,16 @@ async function handleChatCoreInner({
   const connectionCacheOverride = resolveConnectionCacheOverride(credentials?.providerSpecificData);
   const compressionSettingsResult = await resolveCompressionSettings(log);
   const grevCachingEnabled = !!compressionSettingsResult.settings && compressionSettingsResult.settings.grevCachingEnabled !== false;
-  const injectionResult = await injectMemoryAndSkills({
+  const grevKey = apiKeyInfo as { id?: string; compressionEnabled?: boolean } | null;
+  const injectionResult = await grevPrefix(injectMemoryAndSkills, {
+    session: explicitSessionIdHeader || getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-session-id") || conversationId,
+    principal: grevKey?.id,
+    enabled: grevCachingEnabled && !noLogEnabled && grevKey?.compressionEnabled !== false &&
+      !/^(true|1|yes)$/i.test(getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-omniroute-no-cache") ?? "") &&
+      resolveCompressionHeader(clientRawRequest?.headers ?? null)?.trim().toLowerCase() !== "off" &&
+      !isCompressionExcluded({ provider, model: effectiveModel, comboName: isCombo ? comboName : null },
+        compressionSettingsResult.settings?.exclusions),
+  }, {
     grevCachingEnabled,
     body,
     memoryOwnerId,
