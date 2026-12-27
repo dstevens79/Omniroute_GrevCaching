@@ -2,6 +2,7 @@ import { getDbInstance } from "./core";
 
 export type Decision = "direct" | "fetch" | "other" | "unknown" | "followup" | "failed";
 export type Snapshot = {
+  chatKey?: string; // Scoped fingerprint only, never the client session identifier.
   provider: string;
   model: string;
   limit: number | null;
@@ -9,6 +10,7 @@ export type Snapshot = {
   reclaimed: number;
   blocks: number;
   rolloverGroups?: number[];
+  packedReferences?: number;
   originalChars?: number;
   referenceChars?: number;
   newReferences?: number;

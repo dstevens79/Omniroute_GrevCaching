@@ -1,3 +1,4 @@
+import { packedEntries } from "../../services/compression/engines/appendPreservingCcr/packedIndex.ts";
 import { createHash } from "node:crypto";
 
 import type { Decision, Result } from "@/lib/db/rolloverReport";
@@ -33,6 +34,17 @@ export function markerCount(body: Obj) {
   for (const m of list(body.messages ?? body.input)) {
     const c = m.content;
     if (m.role !== "assistant") continue;
+    const packed = packedEntries(
+      typeof c === "string"
+        ? c
+        : list(c)
+            .map((p) => p.text)
+            .join("")
+    );
+    if (packed.length) {
+      n += packed.length;
+      continue;
+    }
     if (
       typeof c === "string"
         ? c.startsWith("[CCR retrieve hash=")
@@ -133,7 +145,8 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
   const last = key ? histories.get(key) : undefined;
   const markers: string[] = [],
     weights: number[] = [];
-  let referenceChars = 0;
+  let referenceChars = 0,
+    packedReferences = 0;
   let originalChars = 0,
     instruction = 0;
   for (const m of list(body.messages ?? body.input)) {
@@ -146,6 +159,18 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
     if (m.role === "system" && c.startsWith("[CCR context rollover]")) {
       instruction += estimate([m]);
       referenceChars += c.length;
+    }
+    const packed = m.role === "assistant" ? packedEntries(c) : [];
+    if (packed.length) {
+      referenceChars += c.length;
+      const cost = estimate([m]);
+      for (const [i, entry] of packed.entries()) {
+        markers.push(entry.hash);
+        originalChars += entry.chars;
+        weights.push(i === 0 ? cost : 0);
+      }
+      packedReferences += packed.length;
+      continue;
     }
     const match = m.role === "assistant" && /^\[CCR retrieve hash=([^ \]]+) chars=(\d+)\]/.exec(c);
     if (!match) continue;
@@ -171,6 +196,16 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
   const sizes = last && (extendsLast || missing) ? [...last.sizes] : [];
   const added = missing ? 0 : markers.length - (extendsLast ? last.markers.length : 0);
   if (added) sizes.push(added);
+  // The ledger still tracks every leaf hash. Only the display boundaries fold.
+  if (packedReferences && !missing) {
+    let remaining = packedReferences;
+    const tail: number[] = [];
+    for (const size of sizes) {
+      if (size > remaining) tail.push(size - remaining);
+      remaining = Math.max(0, remaining - size);
+    }
+    sizes.splice(0, sizes.length, packedReferences, ...tail);
+  }
   if (weights.length) weights[0] += instruction;
   let offset = -missing;
   const rolloverGroups: number[] = [];
@@ -195,7 +230,15 @@ export function startWindow(scope: unknown[] | null, body: Obj, estimate: (v: un
     if (histories.size > 512) histories.delete(histories.keys().next().value!);
   }
   return {
-    snapshot: { rolloverGroups, originalChars, referenceChars, newReferences: added, priorWindow },
+    snapshot: {
+      ...(key ? { chatKey: key.slice(0, 32) } : {}),
+      rolloverGroups,
+      ...(packedReferences ? { packedReferences } : {}),
+      originalChars,
+      referenceChars,
+      newReferences: added,
+      priorWindow,
+    },
     finish(r: Result) {
       if (!state.waiting) return;
       state.waiting = false;

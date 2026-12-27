@@ -2,7 +2,10 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { it, expect } from "vitest";
-import { ReportBody } from "../../../src/app/(dashboard)/dashboard/analytics/RolloverReport";
+import {
+  ActiveChats,
+  ReportBody,
+} from "../../../src/app/(dashboard)/dashboard/analytics/RolloverReport";
 it("reports occupied rollover segments and partial prefix reuse", () => {
   const html = renderToStaticMarkup(
     <ReportBody
@@ -33,8 +36,22 @@ it("reports occupied rollover segments and partial prefix reuse", () => {
   expect(html).toContain("70 rollover, 360 active, 570 free");
   expect(html).toContain("90.0%");
   expect(html).toContain("10.0%");
-  expect(html).toContain("R1 ≈40 + R2 ≈30");
-  expect(html).toContain("Original archive");
+  const root = document.createElement("div");
+  root.innerHTML = html;
+  const key = root.querySelector('ol[aria-label="Rollover footprints in tokens"]')!;
+  expect([...key.children].map((node) => node.textContent?.replace(/\s/g, ""))).toEqual([
+    "R1≈40",
+    "R2≈30",
+  ]);
+  const segments = root.querySelectorAll<HTMLElement>("[data-segmented] > div");
+  expect([...segments].map((node) => node.style.width)).toEqual(["4%", "3%", "36%"]);
+  expect(segments[0].style.backgroundColor).not.toBe(segments[1].style.backgroundColor);
+  expect(segments[0].title).toContain("≈40 tokens");
+  expect(html).not.toContain("Window details");
+  expect(html).toContain("Effective window");
+  expect(html).toContain("420 original archived tokens + 360 active + 570 free");
+  expect(html).toContain("1.35×");
+  for (const value of ["7.0%", "36.0%", "57.0%"]) expect(html).toContain(value);
   expect(html).toContain("70 + 360");
   expect(html).not.toContain(">Free<");
   expect(html).not.toContain(">Rollover<");
@@ -96,6 +113,143 @@ it("keeps ordinary KV measurements independent of archive reports", () => {
   expect(history).toContain('data-label="Active">56,000</td>');
   expect(history).not.toContain("0 + 56,000");
   expect(history).toContain('aria-label="Measured"');
+});
+
+it("keeps simultaneous same-model chats separate and expires idle gauges", () => {
+  const now = 2000000;
+  const base = {
+    at: now,
+    provider: "local",
+    model: "qwen",
+    limit: 1000,
+    input: 400,
+    reclaimed: 0,
+    blocks: 0,
+    reason: "gateway-ready",
+    trigger: 900,
+    compacted: false,
+    followup: false,
+    outcome: "direct" as const,
+    ttft: 2,
+    prompt: 400,
+    cache: 0,
+  };
+  const html = renderToStaticMarkup(
+    <ActiveChats
+      now={now}
+      samples={[
+        { ...base, chatKey: "aaaa1111", outcome: "unknown", prompt: null },
+        { ...base, chatKey: "bbbb2222" },
+        { ...base, chatKey: "aaaa1111", at: now - 10, rolloverGroups: [40, 10, 10, 10] },
+        { ...base, chatKey: "cccc3333", outcome: "failed" },
+        { ...base },
+        { ...base, chatKey: "dddd4444", at: now - 900001 },
+      ]}
+    />
+  );
+  expect(html.match(/ rollover, /g)).toHaveLength(2);
+  expect(html).toContain("70 rollover, 330 active, 600 free");
+  expect(html).toContain("0 rollover, 400 active, 600 free");
+  expect(html).toContain("4 rollover segments");
+  expect(html).toContain("Chat aaaa1111 · In progress");
+  expect(html).not.toContain("Chat dddd4444");
+  expect(html).not.toContain("Chat cccc3333");
+});
+
+it("shows live tags and call-weighted CCR delivery by chat, separate from KV hits", () => {
+  const base = {
+    at: 100,
+    provider: "local",
+    model: "qwen",
+    limit: 10000,
+    input: 5000,
+    reclaimed: 0,
+    blocks: 27,
+    reason: "archived",
+    trigger: 9000,
+    compacted: false,
+    followup: false,
+    outcome: "direct" as const,
+    ttft: 12,
+    prompt: 5000,
+    cache: 4999,
+    rolloverGroups: [90],
+    chatKey: "one",
+  };
+  const node = document.createElement("div");
+  node.innerHTML = renderToStaticMarkup(
+    <ActiveChats
+      now={110}
+      samples={[
+        base,
+        { ...base, chatKey: "two", gatewayAttempts: 2, gatewayDelivered: 0 },
+        { ...base, chatKey: "three" },
+        { ...base, chatKey: "four", rolloverGroups: [], blocks: 0 },
+        { ...base, at: 98, gatewayAttempts: 3, gatewayDelivered: 2 },
+        { ...base, at: 96, gatewayAttempts: 1, gatewayDelivered: 1 },
+        { ...base, at: 95, outcome: "failed", gatewayAttempts: 2, gatewayDelivered: 1 },
+      ]}
+    />
+  );
+  const chat = (id: string) => node.querySelector('section[aria-label="Chat ' + id + '"]')!;
+  expect(chat("one").querySelector('[aria-label="75% CCR hit rate"]')).toBeTruthy();
+  const stats = chat("one").querySelector('[aria-label="75% CCR hit rate"]')!.parentElement!
+    .nextElementSibling!;
+  expect([...stats.querySelectorAll("strong")].map((x) => x.textContent)).toEqual([
+    "27",
+    "4",
+    "3",
+    "1",
+  ]);
+  expect(chat("two").querySelector('[aria-label="0% CCR hit rate"]')).toBeTruthy();
+  expect(chat("three").querySelector('[aria-label="No CCR lookups yet"]')).toBeTruthy();
+  expect(chat("four").textContent).not.toContain("CCR hit rate");
+  expect(node.querySelectorAll('ol[aria-label="Rollover footprints in tokens"]')).toHaveLength(0);
+});
+
+it("uses cumulative net savings once across three rollovers and repeated requests", () => {
+  const s = {
+    at: 500,
+    chatKey: "stable",
+    model: "model",
+    provider: "local",
+    limit: 65536,
+    input: 46253,
+    blocks: 48,
+    prompt: 46253,
+    trigger: 58522,
+    rolloverGroups: [2298, 1742, 2088],
+    originalChars: 567645,
+    referenceChars: 22526,
+    newReferences: 0,
+    reclaimed: 138031,
+    reason: "archived",
+    compacted: false,
+    followup: false,
+    outcome: "direct" as const,
+    ttft: 50,
+    cache: 0,
+  };
+  const html = renderToStaticMarkup(
+    <ActiveChats
+      now={500}
+      samples={[
+        s,
+        { ...s, at: 400, reclaimed: 138030, newReferences: 15 },
+        { ...s, at: 300, reclaimed: 91911, rolloverGroups: [2298, 1742], blocks: 33 },
+      ]}
+    />
+  );
+  expect(html).toContain("203,566");
+  expect(html).toContain("\u2248144,158 stored");
+  expect(html).toContain("\u2248138,030 saved");
+  expect(html).toContain("3.11×");
+  expect(html).toContain("144,158 original archived tokens + 40,125 active + 19,283 free");
+  const before = renderToStaticMarkup(
+    <ReportBody samples={[{ ...s, blocks: 0, rolloverGroups: [], reclaimed: 0 }]} />
+  );
+  expect(before).toContain("1.00×");
+  expect(before).not.toContain("Window details");
 });
 
 it("shows a zero-hit rollover as a reread in bars, history and weighted reuse", () => {

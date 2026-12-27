@@ -1,5 +1,6 @@
 "use client";
 import { useState, useEffect } from "react";
+import { Tags, Search, CircleCheck, CircleX } from "lucide-react";
 import type { Sample } from "@/lib/db/rolloverReport";
 import { contextBar, reuse, totals } from "./rolloverMetrics";
 import styles from "./rollover.module.css";
@@ -144,9 +145,10 @@ function CacheSummary({ rows }: { rows: Sample[] }) {
         <summary>How reuse is measured</summary>
         <p>
           Weighted reuse divides all reused tokens by all measured tokens. Ordinary turns compare
-          against the previous prompt and reply, excluding new input. When the window rolls over, compacts or
-          shrinks, the rebuilt prompt counts instead. All uncached tokens in it count as reread,
-          including any new input. The provider does not separate those, so New shows a dash.
+          against the previous prompt and reply, excluding new input. When the window rolls over,
+          compacts or shrinks, the rebuilt prompt counts instead. All uncached tokens in it count as
+          reread, including any new input. The provider does not separate those, so New shows a
+          dash.
         </p>
       </details>
     </>
@@ -205,7 +207,8 @@ function History({ rows }: { rows: Sample[] }) {
                       : null;
                   const prior = t
                     ? (t.added == null ? "Rebuilt window · " : "Previous window · ") +
-                      fmt(t.prior) + " tokens"
+                      fmt(t.prior) +
+                      " tokens"
                     : undefined;
                   const cells = [
                     bar.rollover ? (
@@ -275,13 +278,164 @@ function History({ rows }: { rows: Sample[] }) {
     </>
   );
 }
-function Gauge({ sample: s }: { sample: Sample }) {
+function CcrHits({ sample, rows }: { sample: Sample; rows: Sample[] }) {
+  // Count calls in this chat, not references seen repeatedly in successive prompts.
+  let attempts = 0,
+    hits = 0;
+  for (const row of rows) {
+    if (row.outcome === "failed" || row.outcome === "unknown") continue;
+    attempts += row.gatewayAttempts ?? 0;
+    hits += row.gatewayDelivered ?? 0;
+  }
+  const rate = attempts ? (100 * hits) / attempts : null;
+  const pct = rate == null ? "—" : Number.isInteger(rate) ? rate + "%" : percent(rate);
+  const counts = [
+    {
+      label: "Tags",
+      value: sample.blocks,
+      Icon: Tags,
+      color: "var(--ccr-tags)",
+      hint: "References in the current prompt",
+    },
+    {
+      label: "Lookups",
+      value: attempts,
+      Icon: Search,
+      color: "var(--ccr-lookups)",
+      hint: "CCR calls processed for this chat in the selected period",
+    },
+    {
+      label: "Hits",
+      value: hits,
+      Icon: CircleCheck,
+      color: "var(--ccr-hit)",
+      hint: "Archive blocks delivered to the model",
+    },
+    {
+      label: "Misses",
+      value: attempts - hits,
+      Icon: CircleX,
+      color: "var(--ccr-miss)",
+      hint: "Lookups that returned no archive text",
+    },
+  ];
+  return (
+    <div className={styles.ccrPanel}>
+      <div
+        className={styles.ccrRate}
+        title="Hits divided by lookups in the selected period. A hit confirms delivery of archive text."
+      >
+        <svg
+          viewBox="0 0 52 52"
+          width="54"
+          height="54"
+          role="img"
+          aria-label={rate == null ? "No CCR lookups yet" : pct + " CCR hit rate"}
+        >
+          <circle
+            cx="26"
+            cy="26"
+            r="21"
+            fill="none"
+            stroke={rate == null ? "#94a3b842" : "var(--ccr-miss)"}
+            strokeWidth="6"
+          />
+          {hits > 0 && (
+            <circle
+              cx="26"
+              cy="26"
+              r="21"
+              fill="none"
+              stroke="var(--ccr-hit)"
+              strokeWidth="6"
+              pathLength="100"
+              strokeDasharray={String(rate) + " 100"}
+              transform="rotate(-90 26 26)"
+            />
+          )}
+        </svg>
+        <div>
+          <small>CCR hit rate</small>
+          <strong className={reuseTone(rate)}>{pct}</strong>
+        </div>
+      </div>
+      <div className={styles.ccrCounts}>
+        {counts.map(({ label, value, Icon, color, hint }) => (
+          <div key={label} title={hint}>
+            <small>
+              <Icon size={15} strokeWidth={2} color={color} aria-hidden="true" />
+              {label}
+            </small>
+            <strong>{fmt(value)}</strong>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+const segmentColors = ["#36c6b3", "#65d8e4", "#5ad59c", "#a1e5cf"];
+function segmentColor(index: number) {
+  return segmentColors[index % segmentColors.length];
+}
+
+// The engine measures the whole transcript before and after archival. This is
+// already cumulative, so adding successive samples would count old turns again.
+function archiveSavings(s: Sample, rows: Sample[]) {
+  if (!s.blocks && !s.rolloverGroups?.length) return 0;
+  if (s.compacted || s.reason !== "archived" || !Number.isFinite(s.reclaimed)) return null;
+  // Keep the estimate stable between cuts despite whole-prompt token rounding.
+  if (s.chatKey && s.newReferences === 0 && s.originalChars) {
+    for (const previous of rows) {
+      if (previous.at > s.at || previous.chatKey !== s.chatKey) continue;
+      if (
+        previous.originalChars !== s.originalChars ||
+        previous.referenceChars !== s.referenceChars ||
+        previous.blocks !== s.blocks ||
+        previous.limit !== s.limit
+      )
+        break;
+      if (
+        previous.newReferences &&
+        previous.reason === "archived" &&
+        !previous.compacted &&
+        Math.abs(previous.reclaimed - s.reclaimed) <= 1
+      )
+        return previous.reclaimed;
+    }
+  }
+  return s.reclaimed;
+}
+
+function Gauge({
+  sample: s,
+  label = "Latest request",
+  rows,
+}: {
+  sample: Sample;
+  label?: string;
+  rows: Sample[];
+}) {
   const bar = contextBar(s);
+  const saved = archiveSavings(s, rows);
+  const limit = s.limit && s.limit > 0 ? s.limit : null;
+  const represented = saved != null && bar.rollover ? saved + bar.rollover : null;
+  const effective = limit != null && saved != null ? limit + saved : null;
+  const share = (tokens: number | null) =>
+    limit && tokens != null ? <span>{percent((100 * tokens) / limit)}</span> : null;
+  const effectiveHint =
+    effective != null && saved != null && bar.rollover != null
+      ? fmt(saved + bar.rollover) +
+        " original archived tokens + " +
+        fmt(bar.active) +
+        " active + " +
+        fmt(bar.free) +
+        " free. Estimated capacity including referenced history."
+      : "Effective capacity unavailable for this sample";
   return (
     <div>
       <div className={styles.top}>
         <div>
-          <small>Latest request</small>
+          <small>{label}</small>
           <h3>{s.model}</h3>
           <span>
             {s.provider} · {new Date(s.at).toLocaleString()}
@@ -306,14 +460,25 @@ function Gauge({ sample: s }: { sample: Sample }) {
             " free"
           }
           className={styles.track}
+          data-segmented={bar.groups.length > 1 || undefined}
         >
           {bar.groups.map((g, i) => (
             <div
               key={i}
-              className={styles.saved}
-              style={{ width: g.width + "%", backgroundColor: i % 2 ? "#0d9488" : "#2dbdaf" }}
-              title={"Rollover " + (i + 1) + " · ≈" + fmt(g.tokens) + " tokens"}
-            />
+              className={styles.segment}
+              style={{ width: g.width + "%", backgroundColor: segmentColor(i) }}
+              title={
+                (i === 0 && s.packedReferences ? "Packed rollover " : "Rollover ") +
+                (i + 1) +
+                " · ≈" +
+                fmt(g.tokens) +
+                " tokens · " +
+                percent(g.width) +
+                " of the window"
+              }
+            >
+              <b aria-hidden="true">R{i + 1}</b>
+            </div>
           ))}
           <div className={styles.used} style={{ width: bar.activePct + "%" }} />
           {bar.triggerPct != null && (
@@ -326,8 +491,24 @@ function Gauge({ sample: s }: { sample: Sample }) {
       ) : (
         <p>Window unavailable. Set a model context limit to measure headroom.</p>
       )}
+      {bar.groups.length > 1 && (
+        <ol
+          className={styles.segmentKey}
+          aria-label="Rollover footprints in tokens"
+          title={fmt(bar.groups.length) + " rollover segments"}
+        >
+          {bar.groups.map((g, i) => (
+            <li key={i}>
+              <b style={{ backgroundColor: segmentColor(i) }}>
+                {i === 0 && s.packedReferences ? "Packed" : "R" + (i + 1)}
+              </b>
+              ≈{fmt(g.tokens)}
+            </li>
+          ))}
+        </ol>
+      )}
       <div className={styles.grid}>
-        <div>
+        <div title={reason[s.reason] ?? "Rollover"}>
           <small>
             <b className={styles.saved} />
             Rollover space
@@ -335,14 +516,17 @@ function Gauge({ sample: s }: { sample: Sample }) {
           <strong>
             {bar.rollover ? "≈" : ""}
             {fmt(bar.rollover)}
+            {share(bar.rollover)}
           </strong>
-          <span>
-            {bar.rollover == null
-              ? "Footprint unavailable for older sample"
-              : bar.groups.length
-                ? bar.groups.map((g, i) => "R" + (i + 1) + " ≈" + fmt(g.tokens)).join(" + ")
-                : "No references in context"}
-          </span>
+          {represented != null && saved != null && (
+            <div
+              className={styles.stored}
+              title="Estimated original tokens represented by all CCR references"
+            >
+              <span>{"\u2248" + fmt(represented)} stored</span>
+              <span>{"\u2248" + fmt(saved)} saved</span>
+            </div>
+          )}
         </div>
         <div>
           <small>
@@ -352,46 +536,82 @@ function Gauge({ sample: s }: { sample: Sample }) {
           <strong>
             {bar.rollover ? "≈" : ""}
             {fmt(bar.active)}
+            {share(bar.active)}
           </strong>
-          <span>
-            {bar.active == null ? "Only total usage recorded" : "Input outside rollover blocks"}
-          </span>
         </div>
         <div>
           <small>
             <b className={styles.free} />
             Remaining free
           </small>
-          <strong>{fmt(bar.free)}</strong>
-          <span>
-            {s.limit && bar.free != null
-              ? percent((100 * bar.free) / s.limit) + " of the window"
-              : "Unknown window"}
-          </span>
+          <strong>
+            {fmt(bar.free)}
+            {share(bar.free)}
+          </strong>
+        </div>
+        <div className={styles.effective} title={effectiveHint}>
+          <small>Effective window</small>
+          <strong>
+            {saved && effective != null ? "≈" : ""}
+            {fmt(effective)}
+            {effective != null && limit && <span>{(effective / limit).toFixed(2)}×</span>}
+          </strong>
         </div>
       </div>
-      {s.originalChars ? (
-        <p className={styles.note}>
-          Original archive · {fmt(s.originalChars)} characters across {fmt(s.blocks)} references.
-          {s.referenceChars
-            ? " Compressed to " +
-              fmt(s.referenceChars) +
-              " characters · " +
-              (s.originalChars / s.referenceChars).toFixed(2) +
-              "× compression by character count. "
-            : " "}
-          Rollover space includes previews and shared retrieval instructions.
-        </p>
-      ) : null}
-      <div className={styles.note}>
-        {reason[s.reason] ?? "Inactive"}
-        {s.compacted ? " · Last-resort compaction attempted" : ""}
-        {s.trigger > 0 ? " · Trigger at " + fmt(s.trigger) + " tokens" : ""}
-      </div>
+      {bar.rollover ? <CcrHits sample={s} rows={rows} /> : null}
+      {s.compacted && <p className={styles.note}>Last-resort compaction attempted</p>}
     </div>
   );
 }
-export function ReportBody({ samples }: { samples: Sample[] }) {
+const ACTIVE_MS = 15 * 60 * 1000;
+
+export function ActiveChats({ samples, now }: { samples: Sample[]; now: number }) {
+  const groups = new Map<string, Sample[]>();
+  // The API returns newest first. Include earlier turns only for a currently active chat.
+  for (const s of samples) {
+    if (!s.chatKey || s.outcome === "failed") continue;
+    const chat = groups.get(s.chatKey);
+    if (chat) chat.push(s);
+    else if (s.at >= now - ACTIVE_MS) groups.set(s.chatKey, [s]);
+  }
+  // Stable ordering keeps alternating requests from swapping the bars.
+  const chats = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b));
+  return (
+    <>
+      <div className={styles.top}>
+        <h3>Active chats · {chats.length}</h3>
+        <small>Activity in the last 15 minutes</small>
+      </div>
+      {!chats.length && <div className={styles.blank}>No active chats with a session ID.</div>}
+      {chats.map(([id, rows]) => {
+        const pending = rows[0].outcome === "unknown" && rows[0].prompt == null;
+        const latest = rows.find((r) => r.outcome !== "unknown" || r.prompt != null) ?? rows[0];
+        const label = "Chat " + id.slice(0, 8) + (pending ? " · In progress" : "");
+        return (
+          <section className={styles.section} key={id} aria-label={label}>
+            <Gauge sample={latest} label={label} rows={rows} />
+            <details>
+              <summary>KV reuse, turns and retrieval for this chat</summary>
+              <ReportBody samples={rows} detailsOnly />
+            </details>
+          </section>
+        );
+      })}
+      <details className={styles.section}>
+        <summary>All turn history · includes older and unidentified requests</summary>
+        <ReportBody samples={samples} detailsOnly />
+      </details>
+    </>
+  );
+}
+
+export function ReportBody({
+  samples,
+  detailsOnly = false,
+}: {
+  samples: Sample[];
+  detailsOnly?: boolean;
+}) {
   const [filter, setFilter] = useState("");
   const turns = samples.filter(
     (s) => s.outcome !== "failed" && (s.outcome !== "unknown" || s.prompt != null)
@@ -411,14 +631,18 @@ export function ReportBody({ samples }: { samples: Sample[] }) {
           ))}
         </select>
       )}
-      <h3 className={styles.section}>Context window</h3>
-      {rows.length ? (
-        <Gauge sample={rows[0]} />
-      ) : (
-        <div className={styles.blank}>
-          <h3>Waiting for a request</h3>
-          <p>Send a chat through this gateway. KV tracking requires GrevCaching to be on.</p>
-        </div>
+      {!detailsOnly && (
+        <>
+          <h3 className={styles.section}>Context window</h3>
+          {rows.length ? (
+            <Gauge sample={rows[0]} rows={rows.filter((r) => r.chatKey === rows[0].chatKey)} />
+          ) : (
+            <div className={styles.blank}>
+              <h3>Waiting for a request</h3>
+              <p>Send a chat through this gateway. KV tracking requires GrevCaching to be on.</p>
+            </div>
+          )}
+        </>
       )}
       <div className={styles.section}>
         <CacheSummary rows={rows} />
@@ -708,7 +932,7 @@ export default function RolloverReport({
       )}
       {loadedSince === since && stamp > 0 && (
         <>
-          <ReportBody samples={samples} />
+          <ActiveChats samples={samples} now={stamp} />
           <span>
             Updated {new Date(stamp).toLocaleTimeString()} · Latest 4,096 records retained locally
           </span>

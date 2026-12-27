@@ -1,3 +1,4 @@
+import { PACK_AFTER, PACK_HEADER, indexLine } from "./packedIndex.ts";
 import { createHash } from "node:crypto";
 import { rolloverInputBudget } from "../../contextRollover/inputBudget.ts";
 import { ROLLOVER_REPLACEMENT, responseInputIndex } from "../../bodyAdapter.ts";
@@ -24,7 +25,8 @@ type MessageLike = {
 function isCcrMarker(content: unknown): content is string {
   return (
     typeof content === "string" &&
-    /^\[CCR (?:retrieve|archive) hash=[0-9a-f]{24} chars=\d+\]/.test(content)
+    (content.startsWith(PACK_HEADER) ||
+      /^\[CCR (?:retrieve|archive) hash=[0-9a-f]{24} chars=\d+\]/.test(content))
   );
 }
 
@@ -368,7 +370,7 @@ export const archivePermission = Symbol("rollover permission");
 
 // Store only a position and fingerprints. Rebuild references from the authenticated
 // request, never grant retrieval rights from a prior request or keep its messages.
-type Cut = { count: number; digest: string };
+type Cut = { count: number; digest: string; packedThrough: number; batches: number };
 const cuts = new Map<string, Cut>();
 function digestPrefix(messages: MessageLike[], count: number) {
   const hash = createHash("sha256");
@@ -379,7 +381,8 @@ function digestPrefix(messages: MessageLike[], count: number) {
 function materialize(
   messages: MessageLike[],
   boundary: number,
-  options?: CompressionEngineApplyOptions
+  options?: CompressionEngineApplyOptions,
+  previous?: Cut
 ) {
   const candidates = messages.slice(0, boundary) as MessageLike[];
   const minArchiveChars = readBoundedInteger(
@@ -436,18 +439,40 @@ function materialize(
   }
   if (!markersByStart.size) return null;
 
+  // Count successful batches, never individual sections, retries or turns.
+  const added = [...markersByStart.keys()].some((i) => i >= (previous?.count ?? 0));
+  let batches = (previous?.batches ?? 0) + (added ? 1 : 0);
+  let packedThrough = previous?.packedThrough ?? 0;
+  if (batches >= PACK_AFTER) {
+    packedThrough = boundary;
+    batches = 0;
+  }
   const newMessages: MessageLike[] = [];
+  const lines: string[] = [];
+  const flush = () => {
+    if (!lines.length) return;
+    newMessages.push({ role: "assistant", content: PACK_HEADER + lines.join("\n") });
+    lines.length = 0;
+  };
   for (let index = 0; index < messages.length; index++) {
     const replacement = markersByStart.get(index);
     if (replacement) {
-      newMessages.push(...replacement.markers);
+      if (index < packedThrough) {
+        for (const marker of replacement.markers) lines.push(indexLine(String(marker.content)));
+      } else {
+        flush();
+        newMessages.push(...replacement.markers);
+      }
       index += replacement.count - 1;
       continue;
     }
+    // Never move references across a retained exchange or instruction.
+    flush();
     newMessages.push(messages[index] as MessageLike);
   }
 
-  return injectRolloverInstruction(newMessages);
+  flush();
+  return { messages: injectRolloverInstruction(newMessages), packedThrough, batches };
 }
 
 export const appendPreservingCcrEngine: CompressionEngine = {
@@ -498,7 +523,7 @@ export const appendPreservingCcrEngine: CompressionEngine = {
       digestPrefix(messages, previous.count) === previous.digest
     ) {
       frozen = previous.count;
-      projected = materialize(messages, frozen, options);
+      projected = materialize(messages, frozen, options, previous)?.messages ?? null;
       if (!projected) frozen = 0;
     }
     // Check the actual compacted prompt. Compute the whole-turn tail from the
@@ -514,12 +539,17 @@ export const appendPreservingCcrEngine: CompressionEngine = {
       }
     }
     if (boundary > frozen) {
-      const updated = materialize(messages, boundary, options);
+      const updated = materialize(messages, boundary, options, frozen ? previous : undefined);
       if (updated) {
-        projected = updated;
+        projected = updated.messages;
         if (scope) {
           cuts.delete(scope);
-          cuts.set(scope, { count: boundary, digest: digestPrefix(messages, boundary) });
+          cuts.set(scope, {
+            count: boundary,
+            digest: digestPrefix(messages, boundary),
+            batches: updated.batches,
+            packedThrough: updated.packedThrough,
+          });
           if (cuts.size > 512) cuts.delete(cuts.keys().next().value!);
         }
       }

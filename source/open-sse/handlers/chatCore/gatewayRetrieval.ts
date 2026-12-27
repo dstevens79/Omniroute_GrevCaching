@@ -1,3 +1,4 @@
+import { packedEntries } from "../../services/compression/engines/appendPreservingCcr/packedIndex.ts";
 import {
   handleCcrRetrieve,
   inspectCcrBlock,
@@ -46,6 +47,8 @@ function hashes(body: Body) {
         typeof m.content === "string" &&
         /^\[CCR retrieve hash=([a-f0-9]{24}) chars=\d+\]/.exec(m.content)?.[1];
       if (hash) found.add(hash);
+      else if (m?.role === "assistant" && typeof m.content === "string")
+        for (const entry of packedEntries(m.content)) found.add(entry.hash);
     }
   return found;
 }

@@ -70,6 +70,10 @@ test("group new references once and retain only comparable windows", () => {
   assert.deepEqual(first.snapshot.rolloverGroups, [30]);
   first.finish({ ...row, prompt: 49000, completion: 1000 });
   const second = sample("a", ["A", "B"]);
+  assert.match(first.snapshot.chatKey!, /^[a-f0-9]{32}$/);
+  assert.equal(second.snapshot.chatKey, first.snapshot.chatKey);
+  assert.notEqual(sample("different", []).snapshot.chatKey, first.snapshot.chatKey);
+  assert.equal(startWindow(null, {}, () => 0).snapshot.chatKey, undefined);
   assert.equal(second.snapshot.priorWindow, 50000);
   assert.deepEqual(second.snapshot.rolloverGroups, [30]);
   second.finish({ ...row, prompt: 56000, completion: 800 });
