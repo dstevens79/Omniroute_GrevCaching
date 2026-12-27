@@ -860,7 +860,8 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
       effectiveModel,
       calibrationEstimatedInputTokens,
       usage,
-      toolLoopUsage != null
+      // A CCR receipt sums multiple prompts. Never train the single-prompt estimator on it.
+      toolLoopUsage != null || deps.gatewayRetrieval?.attempts > 0
     );
     const cacheUsageLogMeta = buildCacheUsageLogMeta(
       usage,

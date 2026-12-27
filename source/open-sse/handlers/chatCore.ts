@@ -4298,6 +4298,7 @@ async function handleChatCoreInner({
   if (!stream) {
     const nonStreamingOutcome = await runNonStreamingResponse({
     finishRollover,
+    gatewayRetrieval,
       finalizePendingRow,
       agentContext,
       reportSignatureFailure,
@@ -4448,6 +4449,7 @@ async function handleChatCoreInner({
 
   const streamingTailOutcome = await runStreamingTail({
     finishRollover,
+    gatewayRetrieval,
     automaticOpenAIResponses,
     getReplayWindowMs: getIdempotencyWindowMs,
     finalizePendingRow,

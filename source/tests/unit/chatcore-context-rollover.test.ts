@@ -478,7 +478,10 @@ for (const stream of [false, true]) {
     gatewayTest = true;
     try {
       const messages = buildHistory(15);
-      const result = await run(messages, { stream, withRetrieveTool: false });
+      const { getEstimatorCalibrationBucketForTests: bucket } =
+        await import("../../open-sse/services/estimatorCalibration.ts");
+      const modelId = "ccr-multi-leg-" + stream;
+      const result = await run(messages, { stream, modelId, withRetrieveTool: false });
       assert.equal(result.success, true, String((result as { error?: string }).error));
       const answer = await result.response.text();
       assert.ok(answer.includes("ok"), answer.slice(0, 180));
@@ -497,6 +500,7 @@ for (const stream of [false, true]) {
       );
       const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
       assert.equal(readRolloverReport("24h")[0].gatewayDelivered, 1);
+      assert.equal(bucket(TEST_PROVIDER, modelId, true), undefined);
     } finally {
       gatewayTest = false;
     }
