@@ -97,3 +97,23 @@ it("keeps ordinary KV measurements independent of archive reports", () => {
   expect(history).not.toContain("0 + 56,000");
   expect(history).toContain('aria-label="Measured"');
 });
+
+it("shows a zero-hit rollover as a reread in bars, history and weighted reuse", () => {
+  const sample = {
+    at: 2, provider: "local", model: "test", limit: 65536, input: 22040, reclaimed: 30000,
+    blocks: 75, reason: "archived", trigger: 58522, compacted: false, followup: false,
+    outcome: "direct" as const, ttft: 9721, prompt: 22040, cache: 0,
+    priorWindow: null, newReferences: 12,
+  };
+  const root = document.createElement("div");
+  root.innerHTML = renderToStaticMarkup(
+    <ReportBody samples={[sample, { ...sample, at: 1, newReferences: 0,
+      priorWindow: 22040, prompt: 23000, cache: 22040 }]} />
+  );
+  expect(root.textContent).toContain("Weighted reuse50.0%");
+  expect(root.textContent).toContain("Tokens reread22,040");
+  expect(root.querySelector('[role="img"][aria-label*="22,040 reread"]')).toBeTruthy();
+  const row = root.querySelector("tbody tr")!;
+  expect(row.querySelector('[data-label="Reread"]')?.textContent).toBe("22,040100.0%");
+  expect(row.querySelector('[data-label="New"]')?.textContent).toBe("\u2014");
+});

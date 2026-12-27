@@ -138,3 +138,20 @@ test("a failed retry keeps the last measured window and never adds a zero reuse"
   assert.equal(totals([missed, measured]).rate, 98);
   assert.equal(totals([missed, measured]).count, 1);
 });
+
+test("rebuilds count the replacement window once, even with no prior window", () => {
+  const rebuild = { ...row, newReferences: 12, priorWindow: null, prompt: 22040, cache: 0 };
+  const next = { ...rebuild, newReferences: 0, priorWindow: 22042, prompt: 22425, cache: 22041 };
+  assert.equal(reuse(rebuild)?.added, null);
+  assert.equal(reuse(rebuild)?.reread, 22040);
+  assert.equal(reuse({ ...rebuild, cache: 8000 })?.reread, 14040);
+  assert.equal(reuse({ ...rebuild, cache: null }), null);
+  assert.equal(reuse({ ...rebuild, outcome: "failed" }), null);
+  assert.equal(reuse({ ...rebuild, newReferences: 0 }), null);
+  const combined = totals([next, rebuild]);
+  assert.equal(combined.count, 2);
+  assert.equal(combined.reread, 22041);
+  assert.equal(combined.rate, 50);
+  assert.equal(reuse({ ...next, compacted: true, cache: 0 })?.reread, 22425);
+  assert.equal(reuse({ ...next, prompt: 20000, cache: 0 })?.reread, 20000);
+});

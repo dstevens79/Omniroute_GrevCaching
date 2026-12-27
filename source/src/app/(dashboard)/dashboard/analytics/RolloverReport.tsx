@@ -83,7 +83,7 @@ function CacheSummary({ rows }: { rows: Sample[] }) {
       <div className={styles.overview}>
         <div className={styles.bars}>
           <div className={styles.top}>
-            <h4>Previous windows</h4>
+            <h4>Recent windows</h4>
             <small>
               <i />
               Reused <i />
@@ -102,8 +102,7 @@ function CacheSummary({ rows }: { rows: Sample[] }) {
                 " reused · " +
                 fmt(t.reread) +
                 " reread · " +
-                fmt(t.added) +
-                " new · " +
+                (t.added == null ? "rebuilt window · " : fmt(t.added) + " new · ") +
                 fmt(t.processed) +
                 " processed";
               return (
@@ -132,21 +131,22 @@ function CacheSummary({ rows }: { rows: Sample[] }) {
           <div>
             <small>Tokens saved</small>
             <strong>{fmt(stats.count ? stats.reused : null)}</strong>
-            <span>of {fmt(stats.prior)} previous tokens</span>
+            <span>of {fmt(stats.prior)} measured tokens</span>
           </div>
           <div>
             <small>Tokens reread</small>
             <strong>{fmt(stats.count ? stats.reread : null)}</strong>
-            <span>{percent(stats.rate == null ? null : 100 - stats.rate)} of previous context</span>
+            <span>{percent(stats.rate == null ? null : 100 - stats.rate)} of measured tokens</span>
           </div>
         </div>
       </div>
       <details className={styles.explain}>
         <summary>How reuse is measured</summary>
         <p>
-          Saved tokens are previous tokens reused from KV cache. Each bar compares cached input with
-          the preceding prompt plus its generated reply. Totals cover the selected period and model.
-          New tokens, changed rollover batches and incomparable windows are excluded.
+          Weighted reuse divides all reused tokens by all measured tokens. Ordinary turns compare
+          against the previous prompt and reply, excluding new input. When the window rolls over, compacts or
+          shrinks, the rebuilt prompt counts instead. All uncached tokens in it count as reread,
+          including any new input. The provider does not separate those, so New shows a dash.
         </p>
       </details>
     </>
@@ -203,7 +203,10 @@ function History({ rows }: { rows: Sample[] }) {
                     s.prompt != null && s.cache != null && s.prompt >= s.cache
                       ? s.prompt - s.cache
                       : null;
-                  const prior = t ? "Previous window · " + fmt(t.prior) + " tokens" : undefined;
+                  const prior = t
+                    ? (t.added == null ? "Rebuilt window · " : "Previous window · ") +
+                      fmt(t.prior) + " tokens"
+                    : undefined;
                   const cells = [
                     bar.rollover ? (
                       <span
