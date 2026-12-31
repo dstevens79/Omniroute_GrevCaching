@@ -78,6 +78,10 @@ try {
     assert.equal(read(name).toString().replace(/\r\n/g, "\n"), expected.replace(/\r\n/g, "\n"), name);
   }
   assert.ok(read(target).includes("gatewayRetrieval"));
+  assert.ok(read("open-sse/handlers/chatCore/workingContext.ts").includes("context_objective"));
+  assert.ok(read("src/lib/memory/snapshot.ts").includes("memoriesCurrent"));
+  assert.ok(read("src/lib/db/migrations/20261230205716_rollover_samples.sql").includes("rollover_samples"));
+  assert.equal(JSON.parse(read(".grevcaching/state.json")).version, "1.0.5");
   assert.equal(read(".env").toString(), "sentinel");
   assert.equal(read("data/storage.sqlite").toString(), "sentinel");
   run("install", /Already current/);

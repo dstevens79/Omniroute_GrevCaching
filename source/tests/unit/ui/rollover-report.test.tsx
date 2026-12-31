@@ -358,3 +358,43 @@ it("weights compression by footprint and counts each identified chat only once",
     "Compression20.0×"
   );
 });
+
+it.each([
+  [10000, 1, "1"],
+  [128000, 3, "≈18"],
+] as const)("only shows the goal count beside the model at %i", (limit, count, max) => {
+  const html = renderToStaticMarkup(
+    <ReportBody
+      samples={[
+        {
+          at: 1,
+          provider: "llama-cpp",
+          model: "test",
+          limit,
+          input: 6000,
+          reclaimed: 0,
+          blocks: 0,
+          reason: "gateway-ready",
+          trigger: 9000,
+          compacted: false,
+          followup: false,
+          outcome: "direct",
+          ttft: 1,
+          prompt: 6000,
+          cache: 100,
+          goalCount: count,
+          goalMax: limit >= 128000 ? 18 : 1,
+        },
+      ]}
+    />
+  );
+  const root = document.createElement("div");
+  root.innerHTML = html;
+  expect(
+    Array.from(root.querySelectorAll("h3")).some(
+      (h) => h.textContent === "testGoals: " + count + " / " + max
+    )
+  ).toBe(true);
+  expect(html).not.toContain("Working context");
+  if (limit === 10000) expect(html).toContain("6,000 active, 4,000 free");
+});

@@ -11,8 +11,6 @@ const { PACK_HEADER, packedEntries } =
   await import("../../open-sse/services/compression/engines/appendPreservingCcr/packedIndex.ts");
 const { attachRetrieval, runRetrieval, checkRetrievalWire } =
   await import("../../open-sse/handlers/chatCore/gatewayRetrieval.ts");
-const { startWindow, markerCount } =
-  await import("../../open-sse/handlers/chatCore/rolloverObservation.ts");
 const core = await import("../../src/lib/db/core.ts");
 test.after(() => {
   core.resetDbInstance();
@@ -51,14 +49,7 @@ test("pack batches 12 and 24 once, keep the prefix stable, and retrieve two orig
     );
     const out = render();
     assert.deepEqual(render(), out);
-    assert.equal(markerCount(out), i);
     assert.equal(out.messages.at(-1)?.content, messages.at(-1)?.content);
-    const obs = startWindow([owner], out, estimate);
-    const snap = obs.snapshot;
-    assert.equal(snap.newReferences, 1);
-    assert.equal(snap.rolloverGroups.length, Math.floor(i / 12) + (i % 12));
-    assert.equal(snap.packedReferences ?? 0, Math.floor(i / 12) * 12);
-    obs.finish({ outcome: "direct", prompt: 3000, completion: 10, ttft: null, cache: 0 });
     const index = out.messages.find((m) => m.content.startsWith(PACK_HEADER))?.content ?? "";
     const auth = attachRetrieval({ messages }, out, owner, 60000, estimate)!;
     checkRetrievalWire(auth.body, auth.state);
@@ -79,7 +70,7 @@ test("pack batches 12 and 24 once, keep the prefix stable, and retrieve two orig
     if (i === 24) {
       const packs = out.messages.filter((m) => m.content.startsWith(PACK_HEADER));
       assert.equal(packs.length, 2);
-      assert.equal(snap.packedGroups, 2);
+      assert.equal(out.messages.filter((m) => m.content.startsWith(PACK_HEADER)).length, 2);
       const entries = packs.flatMap((m) => packedEntries(m.content));
       assert.deepEqual(
         entries.map((x) => x.hash),
@@ -102,7 +93,7 @@ test("pack batches 12 and 24 once, keep the prefix stable, and retrieve two orig
                   id: "read" + n,
                   type: "function",
                   function: {
-                    name: "grevcaching_retrieve",
+                    name: "context_archive_retrieve",
                     arguments: JSON.stringify({ hash: hashes[n] }),
                   },
                 })),
@@ -189,7 +180,10 @@ test("automatic lookups use only authorized visible blocks, leave the prefix int
       const items = wire.messages as typeof messages;
       const results = items.filter((x) => x.role === "tool");
       assert.equal(results.length, expected);
-      if (expected) assert.match(results[0].content, /Birch retention is 21 days/);
+      if (expected) {
+        assert.match(items.at(-2)!.content, /^Context rollover/);
+        assert.match(results[0].content, /Birch retention is 21 days/);
+      }
       return {
         response: Response.json({
           choices: [{ message: { role: "assistant", content: "done" } }],

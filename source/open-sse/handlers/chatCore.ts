@@ -6,7 +6,6 @@ import { finalizeTranslatedRequest } from "./chatCore/translatedRequestFinalize.
 import { isPassiveCodex, adoptPassiveCodex } from "../services/tokenRefresh/passiveCodex.ts";
 import { isAntigravityRequestRefusal } from "../services/antigravity429Guard.ts";
 import { enforceResponsesToolHistory } from "../translator/helpers/responsesToolHistory.ts";
-import { grevPrefix } from "./chatCore/grevPrefix.ts";
 import {
   injectMemoryAndSkills,
   mergeInjectedFallbackOwnerNames,
@@ -32,6 +31,8 @@ import {
   estimateFinalInputTokenBreakdownAsync,
   estimateUnmappedResponsesInputTokens,
 } from "./chatCore/contextEstimation.ts";
+import { beginWindow,type FinishWindow } from "./chatCore/rolloverTracking.ts";
+import { grevPrefix } from "./chatCore/grevPrefix.ts";
 import { resolveLastResortMessageBudget } from "./chatCore/lastResortBudget.ts";
 import { buildClaudePassthroughBody } from "./chatCore/claudePassthroughBody.ts";
 export {
@@ -305,6 +306,7 @@ import { recordContextEditingTelemetryHook } from "./chatCore/contextEditingTele
 import { recordCompressionCacheStats } from "./chatCore/compressionCacheStats.ts";
 import {
   prepareGatewayRollover,
+  rolloverStats,
   resolveContextRolloverActivation,
 } from "./chatCore/contextRollover.ts";
 import { writeCavemanOutputAnalytics } from "./chatCore/cavemanOutputAnalytics.ts";
@@ -664,8 +666,6 @@ async function messagesReplayIsPrivate(): Promise<boolean> {
   }
 }
 
-let resetGrevBaseline = false;
-
 async function handleChatCoreInner({
   body,
   modelInfo,
@@ -951,7 +951,7 @@ async function handleChatCoreInner({
     return duplicate.result;
   }
   const releaseTurnExecution = turnExecution.release;
-  let finishRollover: ((response:unknown, usage:unknown, ttft:unknown, failed?:boolean, internal?:boolean)=>void)|undefined;
+  let finishRollover:FinishWindow|undefined;
   let turnExecutionHandedOffToStream = false;
   let drainUnpersistedHttpAttempts = () => {};
   // Set once the stream controller exists; see releaseClientAbortListener in streamHandler.ts.
@@ -1508,7 +1508,29 @@ async function handleChatCoreInner({
   const modelRequestDefaultsById = indexModelRequestDefaults(getModelCompatOverrides(provider));
   // A fallback can have its own defaults, and the existing cache keys do not cover
   // all of these parameters. Keep requests for this provider out of response reuse.
-  const semanticCacheEnabled =
+  const compressionSettingsResult = await resolveCompressionSettings(log);
+  const compressionSettings: CompressionConfig | null = compressionSettingsResult.settings;
+  const compressionHeader = resolveCompressionHeader(clientRawRequest?.headers ?? null);
+  const apiKeyCompressionEnabled = apiKeyInfo?.compressionEnabled !== false;
+  const ownerId = (apiKeyInfo as { id?: string } | null)?.id;
+  const compressionExcluded = isCompressionExcluded(
+    { provider, model: effectiveModel, comboName: isCombo ? comboName : null }, compressionSettings?.exclusions
+  );
+  // Explicit key plans, including an empty one, take priority over rollover.
+  const reporting = compressionSettings?.grevCachingEnabled ?? !!compressionSettings?.contextRollover?.enabled;
+  const rolloverEligible = reporting && !noLogEnabled && apiKeyInfo?.compressionEngines == null &&
+    targetFormat === FORMATS.OPENAI && sourceFormat === FORMATS.OPENAI &&
+    resolveContextRolloverActivation({
+      settings: compressionSettings, provider, model: effectiveModel, compressionExcluded,
+      apiKeyCompressionEnabled, compressionHeader, body, gatewayCapable: eligibleChat(body, ownerId),
+    }) && !getUnsupportedParams(provider, model).includes("tools") &&
+    getResolvedModelCapabilities({ provider, model: effectiveModel }).toolCalling !== false;
+  // Explicit session IDs survive retries that change the inferred conversation ID.
+  const grevSession = explicitSessionIdHeader ||
+    getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-session-id") || conversationId;
+  const grevCachingEnabled = rolloverEligible &&
+    !/^(true|1|yes)$/i.test(getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-omniroute-no-cache") ?? "");
+  const semanticCacheEnabled = !(grevCachingEnabled && provider==="llama-cpp" && !backgroundReason && body.cache_prompt!==false) &&
     modelRequestDefaultsById.size === 0 && isSemanticCacheEnabled(settings, apiKeyInfo);
 
   const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model, {
@@ -1639,32 +1661,11 @@ async function handleChatCoreInner({
     body: body as Record<string, unknown>,
   });
   const connectionCacheOverride = resolveConnectionCacheOverride(credentials?.providerSpecificData);
-  const compressionSettingsResult = await resolveCompressionSettings(log);
-  const grevCachingEnabled = !!compressionSettingsResult.settings && compressionSettingsResult.settings.grevCachingEnabled !== false;
-  const grevKey = apiKeyInfo as { id?: string; compressionEnabled?: boolean } | null;
-  // A retry can fork the inferred conversation ID while the client keeps its session.
-  const grevSession = explicitSessionIdHeader ||
-    getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-session-id") || conversationId;
-  const injectionResult = await grevPrefix(injectMemoryAndSkills, {
-    session: grevSession,
-    principal: grevKey?.id,
-    enabled: grevCachingEnabled && !noLogEnabled && grevKey?.compressionEnabled !== false &&
-      !/^(true|1|yes)$/i.test(getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-omniroute-no-cache") ?? "") &&
-      resolveCompressionHeader(clientRawRequest?.headers ?? null)?.trim().toLowerCase() !== "off" &&
-      !isCompressionExcluded({ provider, model: effectiveModel, comboName: isCombo ? comboName : null },
-        compressionSettingsResult.settings?.exclusions),
-  }, {
-    grevCachingEnabled,
-    body,
-    memoryOwnerId,
-    provider,
-    effectiveModel,
+  const prefixScope = { session: grevSession, principal: ownerId, enabled: grevCachingEnabled };
+  const injectionResult = await grevPrefix(injectMemoryAndSkills, prefixScope, {
+    grevCachingEnabled, body, memoryOwnerId, provider, effectiveModel,
     geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
-    connectionCacheOverride,
-    sourceFormat,
-    targetFormat,
-    backgroundReason,
-    log,
+    connectionCacheOverride, sourceFormat, targetFormat, backgroundReason, log,
   });
   body = injectionResult.body;
   const memorySettings = injectionResult.memorySettings;
@@ -1714,14 +1715,10 @@ async function handleChatCoreInner({
   // Context rollover owns proactive context handling for eligible requests. Keep the
   // concrete last-resort budget guard enabled for requests that still exceed the window.
   let contextRolloverActive = false;
-  let rolloverDuration=0;
-  let gatewayRetrieval:GatewayRetrieval|undefined;
-  let preparedRollover: Awaited<ReturnType<typeof prepareGatewayRollover>>["rollover"];
-  let traceRollover=false;
-  let archiveSavings=0;
+  let gatewayRetrieval: GatewayRetrieval | undefined;
+  let rolloverDuration = 0, triggerTokens=0;
   let rolloverReason="inactive";
-  let triggerTokens=0;
-
+  let preparedRollover: Awaited<ReturnType<typeof prepareGatewayRollover>>["rollover"];
   // Keep the LiveZone prefix intact during the proactive pass.
   // Last-resort compaction at the concrete context ceiling remains enabled.
   // Cacheable upstream targets (shouldPreserveCachedHistory) set it too, independently of the
@@ -1774,7 +1771,8 @@ async function handleChatCoreInner({
       comboName: isCombo && !isVirtualAutoCombo ? comboName : null,
     });
 
-    const compressionSettings: CompressionConfig | null = compressionSettingsResult.settings;
+
+
     // #8034 — operator-named model/endpoint exclusions bypass the whole pipeline, exactly
     // like compression being globally disabled, so the body is provably byte-identical.
     // Native Codex passthrough is deliberately NOT part of this exclusion: prompt
@@ -1785,16 +1783,10 @@ async function handleChatCoreInner({
     // compaction + combo overflow fail-fast below still bypass native passthrough by
     // default (reactive compaction is opt-in via NATIVE_CODEX_REACTIVE_COMPACTION_ENABLED). Operators who want byte-identical passthrough
     // can add `codex/*` to the exclusions list.
-    const compressionExcluded = isCompressionExcluded(
-      // #22018: a routed combo request can be excluded by `combo/<name>` / `<name>`
-      // even though its upstream provider/model never appears in the pattern list.
-      { provider, model: effectiveModel, comboName: isCombo ? comboName : null },
-      compressionSettings?.exclusions
-    );
     // A per-key opt-out is a request-scoped hard kill for prompt compression. It
     // deliberately does not disable the independent reactive context-fit safety
     // passes, matching the existing x-omniroute-compression: off contract.
-    const apiKeyCompressionEnabled = apiKeyInfo?.compressionEnabled !== false;
+
     let promptCompressionEnabled =
       compressionSettingsResult.enabled && !compressionExcluded && apiKeyCompressionEnabled;
     reactiveContextCompactionEnabled = compressionSettingsResult.enabled && !compressionExcluded;
@@ -1972,24 +1964,18 @@ async function handleChatCoreInner({
         }
       }
       // Phase 3: per-request override. Unknown values fall through in the resolver (never error).
-      const compressionHeader = resolveCompressionHeader(clientRawRequest?.headers ?? null);
+
       if (compressionHeader) {
         log?.debug?.("COMPRESSION", `x-omniroute-compression header: ${compressionHeader}`);
       }
-      // Supply private retrieval only when this request creates an archive.
-      const ownerId = (apiKeyInfo as {id?:string}|null)?.id;
-      const inheritsPromptPlan = apiKeyInfo?.compressionEngines == null;
-      if (!noLogEnabled && grevCachingEnabled && inheritsPromptPlan && compressionSettings?.contextRollover?.enabled &&
-          targetFormat===FORMATS.OPENAI && sourceFormat===FORMATS.OPENAI &&
-          eligibleChat(body,ownerId) && !getUnsupportedParams(provider, model).includes("tools") &&
-          getResolvedModelCapabilities({ provider, model: effectiveModel }).toolCalling !== false &&
-          resolveContextRolloverActivation({settings:compressionSettings,provider,model:effectiveModel,
-            compressionExcluded,apiKeyCompressionEnabled,compressionHeader,body,gatewayCapable:true})) {
+      // Recheck the body after injection in case a client tool now conflicts.
+      if (rolloverEligible && compressionSettings?.contextRollover?.enabled && eligibleChat(body, ownerId)) {
         const target = await targetWindow();
         const started = performance.now();
         const prepared = await prepareGatewayRollover({
           body, config: compressionSettings.contextRollover, provider, model: effectiveModel,
           session: grevSession || sessionAffinityKey || undefined,
+          focus:grevCachingEnabled && !backgroundReason && body.cache_prompt!==false ? injectionResult : undefined,
           principalId: String(ownerId), modelContextLimit: target.enforced ? target.limit : null,
           requestMaxTokens: forwardedOutputLimit(body, {
             targetFormat, modelSupportsMaxTokens: supportsMaxTokens({ provider, model }), provider,
@@ -1999,17 +1985,11 @@ async function handleChatCoreInner({
         rolloverDuration = Math.round(performance.now() - started);
         preparedRollover = prepared.rollover;
         contextRolloverActive = !!preparedRollover;
-        // GrevCaching owns whole turns from the first budgeted request. Generic
-        // trimming can delete a CCR tag or a client turn. Keep the final cap enforced.
         if (prepared.trigger > 0) reactiveContextCompactionEnabled = false;
-        gatewayRetrieval = preparedRollover?.state;
-        triggerTokens = prepared.trigger;
-        rolloverReason = prepared.reason;
-      }
-      traceRollover=Boolean(grevCachingEnabled && !noLogEnabled && compressionSettings?.enabled && compressionSettings.contextRollover?.enabled);
-      if (traceRollover && rolloverReason === "inactive") {
-        rolloverReason=(!apiKeyCompressionEnabled || compressionHeader?.trim().toLowerCase()==="off")?"opt-out":
-          compressionExcluded || !inheritsPromptPlan?"excluded":"no-tool";
+        if(prepared.direct)body=prepared.direct.body as typeof body;
+        gatewayRetrieval = preparedRollover?.state ?? prepared.direct?.state;
+        triggerTokens=prepared.trigger;
+        rolloverReason=prepared.reason;
       }
       if (contextRolloverActive) {
         // No other engine may rewrite the replayed prefix the rollover keeps cache-stable.
@@ -2153,37 +2133,18 @@ async function handleChatCoreInner({
         modelSupportsMaxTokens: supportsMaxTokens({ provider, model }),
         provider,
       });
-      if (preparedRollover && compressionSettings?.contextRollover) {
-        const rollover = preparedRollover;
-        if(traceRollover){
-          const a=rollover.archiveStats;
-          archiveSavings=a?a.originalTokens-a.compressedTokens:0;
-        }
-        if (rollover.changed) {
-          body = rollover.body as typeof body;
-          estimatedTokens = estimateTokens(body?.messages ?? body?.input ?? []);
-          const { createCompressionStats } = await import("../services/compression/stats.ts");
-          const stats = createCompressionStats(compressionInputBody, rollover.body, "stacked",
-            [...(rollover.archiveStats?.techniquesUsed ?? []), ...(rollover.currentPromptStats?.techniquesUsed ?? [])],
-            undefined, rolloverDuration);
-          stats.engine = rollover.archiveStats ? "append-preserving-ccr" : "current-prompt";
-          const saved = Math.max(0, stats.originalTokens - stats.compressedTokens);
-          tokensCompressed = (tokensCompressed ?? 0) + saved;
-          compressionAnalyticsWritePromise = writeCompressionAnalytics({
-            stats,
-            provider,
-            effectiveModel,
-            effectiveServiceTier,
-            comboName,
-            mode: "context-rollover",
-            compressionComboId: null,
-            skillRequestId,
-            cavemanOutputModeApplied: false,
-            cavemanOutputModeIntensity: null,
-            log,
-          });
-          await compressionAnalyticsWritePromise;
-        }
+      if (preparedRollover?.changed) {
+        body = preparedRollover.body as typeof body;
+        estimatedTokens = estimateTokens(body?.messages ?? body?.input ?? []);
+        const stats = await rolloverStats(compressionInputBody, preparedRollover, rolloverDuration);
+        const saved = Math.max(0, stats.originalTokens - stats.compressedTokens);
+        tokensCompressed = (tokensCompressed ?? 0) + saved;
+        compressionAnalyticsWritePromise = writeCompressionAnalytics({
+          stats, provider, effectiveModel, effectiveServiceTier, comboName, skillRequestId, log,
+          mode: "context-rollover", compressionComboId: null,
+          cavemanOutputModeApplied: false, cavemanOutputModeIntensity: null,
+        });
+        await compressionAnalyticsWritePromise;
       }
       let adaptiveTelemetry:
         import("../services/compression/adaptiveCompression/types.ts").AdaptiveTelemetry | null =
@@ -2813,43 +2774,6 @@ async function handleChatCoreInner({
     );
   }
   body = outputBudget.body;
-  // Never compare an observed window with one from before a disabled interval.
-  if (!grevCachingEnabled || noLogEnabled) {
-    resetGrevBaseline = true;
-  } else if (!noLogEnabled) {
-    try {
-      const {beginSample,finishSample}=await import("@/lib/db/rolloverReport");
-      const {priorFetch,markerCount,observation,startWindow,resetWindowHistory}=await import("./chatCore/rolloverObservation.ts");
-      if (resetGrevBaseline) { resetWindowHistory(); resetGrevBaseline = false; }
-      const followup=priorFetch((clientRawRequest?.body??body) as Record<string,unknown>);
-      const blocks=markerCount(body as Record<string,unknown>);
-      const identity=grevSession || sessionAffinityKey;
-      const windowTrace=startWindow(identity ? [apiKeyInfo?.id,provider,effectiveModel,identity] : null,
-        body as Record<string,unknown>,estimateTokens);
-      beginSample(skillRequestId,{...windowTrace.snapshot,provider:provider??"",model:effectiveModel??"",
-        input:finalEstimatedInputTokens,limit:contextLimitEnforced?finalContextLimit:null,
-        blocks,trigger:triggerTokens,reclaimed:archiveSavings,reason:rolloverReason,
-        compacted:lastResortPasses>0,followup});
-      let recorded=false;
-      finishRollover=(response,usage,ttft,failed,internal)=>{
-        if(recorded)return;
-        recorded=true;
-        try{
-          const result=observation(response,gatewayRetrieval?.attempts ? gatewayRetrieval.initialUsage : usage,ttft,failed,followup,internal);
-          // A private continuation changes history, so never use its totals as the next KV baseline.
-          if(gatewayRetrieval?.attempts)result.completion=null;
-          windowTrace.finish(result);
-          if(gatewayRetrieval?.attempts){
-            result.gatewayAttempts=gatewayRetrieval.attempts;
-            result.gatewayDelivered=gatewayRetrieval.delivered;
-            if(!failed)result.outcome="fetch";
-          }
-          finishSample(skillRequestId,result);
-        }
-        catch{log?.warn?.("CONTEXT","Could not record rollover outcome");}
-      };
-    }catch{log?.warn?.("CONTEXT","Could not record rollover snapshot");}
-  }
   const trustedEffortContext = Object.freeze({
     originModel,
     resolvedThinkingEffort,
@@ -3301,6 +3225,12 @@ async function handleChatCoreInner({
   // Anthropic picks streaming from the body, not the Accept header.
   if (streamForFirstOutput) translatedBody.stream = true;
 
+  if(!noLogEnabled && ownerId)finishRollover=beginWindow(reporting,{
+    id:skillRequestId,owner:ownerId,session:grevSession||sessionAffinityKey,provider,model:effectiveModel,
+    body,clientBody:clientRawRequest?.body,estimateTokens,gateway:gatewayRetrieval,
+    input:finalEstimatedInputTokens,limit:contextLimitEnforced?finalContextLimit:null,
+    trigger:triggerTokens,archive:preparedRollover?.archiveStats,reason:rolloverReason,compacted:lastResortPasses>0,log,
+  });
   // Resolve executor with optional upstream proxy routing. The native / cliproxyapi / dario /
   // fallback modes and the #6339 per-connection override live in chatCore/executorProxy.ts.
   const resolveExecutorWithProxy = createExecutorResolver(log, credentials, validationExecutorFence);
@@ -3496,13 +3426,17 @@ async function handleChatCoreInner({
     _policy?: { allowAccountRotation?: boolean },
     rejection?: HttpAttemptRejectionSlot
   ) => {
-    const send = (next: Record<string,unknown>) =>
-      executeProviderRequestLeaf({...executeProviderRequestDeps,translatedBody:next,gatewayRetrieval},
-        modelToCall,gatewayRetrieval ? false : allowDedup,rejection);
-    return gatewayRetrieval ? runRetrieval(executeProviderRequestDeps.translatedBody,gatewayRetrieval,send)
-      : send(executeProviderRequestDeps.translatedBody);
+    if (!gatewayRetrieval)
+      return executeProviderRequestLeaf(executeProviderRequestDeps, modelToCall, allowDedup, rejection);
+    const send = (next: Record<string, unknown>) =>
+      executeProviderRequestLeaf(
+        { ...executeProviderRequestDeps, translatedBody: next, gatewayRetrieval },
+        modelToCall,
+        false,
+        rejection
+      );
+    return runRetrieval(executeProviderRequestDeps.translatedBody, gatewayRetrieval, send);
   };
-
   // Snapshot + message count helpers extracted to chatCore/providerRequestRegistration.ts
   // (chatCore slice 2).
   const registeredProviderRequest = buildRegisteredProviderRequest(
@@ -4300,8 +4234,7 @@ async function handleChatCoreInner({
   // Non-streaming response
   if (!stream) {
     const nonStreamingOutcome = await runNonStreamingResponse({
-    finishRollover,
-    gatewayRetrieval,
+    finishRollover,gatewayRetrieval,
       finalizePendingRow,
       agentContext,
       reportSignatureFailure,
@@ -4451,8 +4384,7 @@ async function handleChatCoreInner({
   }
 
   const streamingTailOutcome = await runStreamingTail({
-    finishRollover,
-    gatewayRetrieval,
+    finishRollover,gatewayRetrieval,
     automaticOpenAIResponses,
     getReplayWindowMs: getIdempotencyWindowMs,
     finalizePendingRow,
@@ -4558,7 +4490,6 @@ async function handleChatCoreInner({
   } finally {
     if (!turnExecutionHandedOffToStream) {
       try {
-        // Errors before either response handler must release the pending window.
         finishRollover?.(null,null,null,true);
         drainUnpersistedHttpAttempts();
       } catch {}

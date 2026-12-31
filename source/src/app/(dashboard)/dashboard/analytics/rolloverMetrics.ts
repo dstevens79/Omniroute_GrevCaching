@@ -29,7 +29,8 @@ export function contextBar(s: Sample) {
 export function reuse(s: Sample) {
   // A rewrite replaces the comparison window. Only the replacement prompt is
   // charged, never the discarded history. Its fresh input isn't separately metered.
-  const rebuilt = (s.newReferences ?? 0) > 0 ||
+  const rebuilt =
+    (s.newReferences ?? 0) > 0 ||
     (!!s.priorWindow && (s.compacted || (s.prompt != null && s.prompt < s.priorWindow)));
   const prior = rebuilt ? s.prompt : s.priorWindow;
   if (

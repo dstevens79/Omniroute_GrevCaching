@@ -622,7 +622,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
       effectiveModel,
       calibrationEstimatedInputTokens,
       streamUsage,
-      deps.gatewayRetrieval?.attempts > 0
+      (deps.gatewayRetrieval?.attempts > 0 || deps.gatewayRetrieval?.rounds > 0)
     );
     recordStreamingUsageStats(streamUsage, {
       provider,

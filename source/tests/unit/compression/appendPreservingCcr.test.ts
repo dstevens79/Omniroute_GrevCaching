@@ -92,7 +92,7 @@ describe("append-preserving CCR engine", () => {
     )?.content;
     assert.ok(instruction);
     assert.match(instruction, /preview and hash are only an index/i);
-    assert.match(instruction, /make an actual grevcaching_retrieve tool call/i);
+    assert.match(instruction, /make an actual context_archive_retrieve tool call/i);
     assert.match(instruction, /proposing a tool call is not retrieval/i);
     assert.match(instruction, /do not answer.*from a preview, hash, or marker/i);
     assert.match(instruction, /After the tool returns, inspect its result/i);
@@ -111,7 +111,7 @@ describe("append-preserving CCR engine", () => {
         { role: "assistant", content: "Recent answer" },
         { role: "user", content: "Current request" },
       ],
-      tools: [{ type: "function", function: { name: "grevcaching_retrieve" } }],
+      tools: [{ type: "function", function: { name: "context_archive_retrieve" } }],
     };
 
     const result = appendPreservingCcrEngine.apply(body, {
@@ -556,7 +556,7 @@ it("replaces Responses input in order, keeping unmapped items, tool pairs and li
   ];
   const body = {
     input: [dev, ...pair("first"), call, output, ...pair("second"), latest],
-    tools: [{ type: "function", name: "grevcaching_retrieve" }],
+    tools: [{ type: "function", name: "context_archive_retrieve" }],
   };
   const result = await applyContextRollover({
     body,

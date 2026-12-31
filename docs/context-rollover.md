@@ -1,10 +1,20 @@
-# Context rollover in GrevCaching 1.0.3
+# Context rollover in GrevCaching 1.0.5
 
 ## Ordinary turns
 
 GrevCaching keeps the beginning of the prompt stable so the provider can reuse its KV cache. If the last window held 50,000 tokens and the next turn adds 6,000, processing only those 6,000 means 100% reuse. If the provider rereads 10,000 old tokens, reuse is 80%. Provider eviction, prompt edits and rollover can all cause rereads.
 
 **Weighted reuse** divides total reused tokens by total previous tokens across measured turns. Rereads during rollover count. A missing cache measurement contributes neither a hit nor a miss.
+
+## Memory and goals
+
+Use an authenticated OpenAI-compatible llama-cpp chat with tool support, automatic tool choice, a stable session ID and rollover enabled. The gateway checks the owner, IDs and timestamps of injected memories before reusing them. Edits, expiry and deletion refresh the injection on the next request. An unrelated addition leaves the prefix intact. Deletion does not remove words the client sends in conversation history.
+
+The model can register an ongoing assignment through the private `context_objective` tool. A goal keeps its original wording and user request. The model can replace its progress note and close a finished goal. At rollover the gateway brings the assignment and latest progress into the active window. Use `/cancel 2` to clear goal 2 or `/cancel` to clear all.
+
+Below 128,000 tokens, each chat can have one goal. Larger windows support as many as fit. Goals, requests and notes use up to 1.25% of the model window. Memory injection retains its independent limits. Working context is process-local and expires after an hour of inactivity.
+
+The dashboard displays the number of active goals and an estimated capacity for large windows. The local report table retains the latest 4,096 measurements without prompt, goal or memory text. No-log requests skip reporting. Uninstall restores source files and leaves the database intact.
 
 ## When the window fills
 
@@ -20,7 +30,7 @@ The trigger uses the input budget after reserving output and applying the modelâ
 
 For a short recall question, GrevCaching can match keywords and identifiers against the chatâ€™s references and append matching passages before the first model call. The model can also request an archived passage through a private gateway tool. No client MCP setup is required.
 
-**Automatic retrieval can make up to three extra upstream calls per request.** These calls add latency and can incur provider charges. If the model mixes client and archive calls, the gateway forwards the client calls once. The model can request the archive again after the client returns results.
+Private retrieval and goal calls share a limit of three continuation rounds. If a provider rejects a named goal choice with HTTP 400 or 422, the gateway can retry once with automatic tool choice. These calls add latency and can incur provider charges. If the model mixes client and archive calls, the gateway forwards the client calls once. The model can request the archive again after the client returns results.
 
 **Delivered** counts successful passage deliveries. To check recall, compare the answer with the original passage. A successful lookup alone cannot establish accuracy.
 

@@ -88,6 +88,19 @@ function setupFetchMock(overrides?: Record<string, unknown>): { puts: CapturedPu
 }
 
 describe("GrevCaching master switch", () => {
+  it.each([false, true])(
+    "inherits rollover activation %s before the first explicit switch",
+    async (enabled) => {
+      setupFetchMock({ contextRollover: { enabled } });
+      const { default: Panel } =
+        await import("../../../src/app/(dashboard)/dashboard/context/settings/CompressionPanel");
+      const el = mount(<Panel />);
+      await flush();
+      expect(el.querySelector<HTMLInputElement>('[aria-label="GrevCaching"]')!.checked).toBe(
+        enabled
+      );
+    }
+  );
   it("saves only its own setting even while global compression is off", async () => {
     const { puts } = setupFetchMock({ enabled: false, grevCachingEnabled: true });
     const { default: Panel } =

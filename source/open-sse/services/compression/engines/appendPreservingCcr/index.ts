@@ -108,6 +108,17 @@ function isPlainConversationMessage(message: MessageLike): boolean {
 }
 
 /** Keep exchanges intact; leave instructions live and preserve tool-call chains. */
+function isExchange(current: MessageLike, next: MessageLike | undefined) {
+  return (
+    current.role === "user" &&
+    isPlainConversationMessage(current) &&
+    next?.role === "assistant" &&
+    isArchivableMessage(next) &&
+    (responseInputIndex(current) === undefined ||
+      responseInputIndex(next) === responseInputIndex(current)! + 1) &&
+    isPlainConversationMessage(next)
+  );
+}
 function buildArchiveUnits(messages: MessageLike[]): Array<{ start: number; unit: ArchiveUnit }> {
   const units: Array<{ start: number; unit: ArchiveUnit }> = [];
   for (let index = 0; index < messages.length; index++) {
@@ -115,15 +126,7 @@ function buildArchiveUnits(messages: MessageLike[]): Array<{ start: number; unit
     if (!isArchivableMessage(current)) continue;
 
     const next = messages[index + 1];
-    if (
-      current.role === "user" &&
-      isPlainConversationMessage(current) &&
-      next?.role === "assistant" &&
-      isArchivableMessage(next) &&
-      (responseInputIndex(current) === undefined ||
-        responseInputIndex(next) === responseInputIndex(current)! + 1) &&
-      isPlainConversationMessage(next)
-    ) {
+    if (isExchange(current, next)) {
       units.push({ start: index, unit: { kind: "exchange", messages: [current, next] } });
       index++;
       continue;
@@ -137,24 +140,10 @@ function buildArchiveUnits(messages: MessageLike[]): Array<{ start: number; unit
       continue;
     }
 
-    if (hasToolCall(current)) {
-      const chain = [current];
-      let cursor = index + 1;
-      while (cursor < messages.length && isToolResult(messages[cursor])) {
-        chain.push(messages[cursor]);
-        cursor++;
-      }
-      units.push({ start: index, unit: { kind: "special", messages: chain } });
-      while (index + 1 < cursor) index++;
-      continue;
-    }
-
-    if (isToolResult(current)) {
+    if (hasToolCall(current) || isToolResult(current)) {
       const start = index;
-      const chain = [current];
-      while (isToolResult(messages[index + 1])) chain.push(messages[++index]);
-      units.push({ start, unit: { kind: "special", messages: chain } });
-      continue;
+      while (isToolResult(messages[index + 1])) index++;
+      units.push({ start, unit: { kind: "special", messages: messages.slice(start, index + 1) } });
     }
   }
   return units;
@@ -211,7 +200,7 @@ const CCR_ROLLOVER_INSTRUCTION = [
   `${CCR_ROLLOVER_SENTINEL} Older context has been replaced in-place by ordered CCR references.`,
   "A reference preview and hash are only an index; neither contains the archived conversation.",
   "When a question depends on older context, choose the most relevant reference from its preview",
-  "and make an actual grevcaching_retrieve tool call using that reference's exact hash before",
+  "and make an actual context_archive_retrieve tool call using that reference's exact hash before",
   "answering. Merely mentioning the marker or proposing a tool call is not retrieval; wait for the",
   "tool result. Do not answer, quote, or infer archived facts from a preview, hash, or marker.",
   "After the tool returns, inspect its result and use the returned archived content as evidence.",
@@ -245,14 +234,7 @@ function readBoundedInteger(value: unknown, fallback: number, min: number, max: 
   return Math.min(max, Math.max(min, Math.floor(value)));
 }
 
-function resolveArchiveBoundary(
-  body: Record<string, unknown>,
-  messages: MessageLike[],
-  options?: CompressionEngineApplyOptions,
-  frozen = 0
-): number {
-  const inputBudget = rolloverInputBudget(options?.modelContextLimit, options?.requestMaxTokens);
-  if (inputBudget === null) return 0;
+function retention(options?: CompressionEngineApplyOptions) {
   const triggerPercent = readBoundedInteger(
     options?.stepConfig?.["triggerPercent"],
     DEFAULT_APPEND_PRESERVING_CCR_CONFIG.triggerPercent,
@@ -271,35 +253,31 @@ function resolveArchiveBoundary(
     1,
     100
   );
-  const measure = options?.stepConfig?.measureWindow;
-  const projectedTokens =
-    options?.stepConfig?.archivePermission === archivePermission && typeof measure === "function"
-      ? measure(body, frozen > 0)
-      : estimateCompressionTokens(body);
-  if (projectedTokens < (inputBudget * triggerPercent) / 100) {
-    return 0;
+  return { triggerPercent, preserveRecentPercent, minRetainedMessages };
+}
+function legacyCut(
+  messages: MessageLike[],
+  inputBudget: number,
+  preserveRecentPercent: number,
+  maxBoundary: number
+) {
+  let tail = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    tail += estimateCompressionTokens({ messages: [messages[i]] });
+    if (tail < (inputBudget * preserveRecentPercent) / 100) continue;
+    let cut = Math.min(i, maxBoundary);
+    while (cut > 0 && messages[cut].role !== "user") cut--;
+    return cut;
   }
-
-  const maxBoundary = Math.max(0, messages.length - minRetainedMessages);
-  if (maxBoundary === 0) return 0;
-
-  // Standalone compression calls use the legacy total-window configuration.
-  // Only the gateway has the authenticated, frozen history boundary.
-  if (
-    options?.stepConfig?.archivePermission !== archivePermission ||
-    (!options.stepConfig.rolloverScope && typeof measure !== "function")
-  ) {
-    let tail = 0;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      tail += estimateCompressionTokens({ messages: [messages[i]] });
-      if (tail < (inputBudget * preserveRecentPercent) / 100) continue;
-      let cut = Math.min(i, maxBoundary);
-      while (cut > 0 && messages[cut].role !== "user") cut--;
-      return cut;
-    }
-    return 0;
-  }
-
+  return 0;
+}
+function activeCut(
+  messages: MessageLike[],
+  frozen: number,
+  inputBudget: number,
+  preserveRecentPercent: number,
+  minRetainedMessages: number
+) {
   // The in-flight user request (including its tool chain) is protected,
   // but cannot satisfy either the prior-history target or its message floor.
   let current = messages.length - 1;
@@ -326,6 +304,33 @@ function resolveArchiveBoundary(
     if (kept >= target && count >= minRetainedMessages && messages[i].role === "user") return i;
   }
   return 0;
+}
+function resolveArchiveBoundary(
+  body: Record<string, unknown>,
+  messages: MessageLike[],
+  options?: CompressionEngineApplyOptions,
+  frozen = 0
+): number {
+  const inputBudget = rolloverInputBudget(options?.modelContextLimit, options?.requestMaxTokens);
+  if (inputBudget === null) return 0;
+  const { triggerPercent, preserveRecentPercent, minRetainedMessages } = retention(options);
+  const { measure, projectedTokens } = measureProjection(body, frozen, options);
+  if (projectedTokens < (inputBudget * triggerPercent) / 100) {
+    return 0;
+  }
+
+  const maxBoundary = Math.max(0, messages.length - minRetainedMessages);
+  if (maxBoundary === 0) return 0;
+
+  // Standalone compression calls use the legacy total-window configuration.
+  // Only the gateway has the authenticated, frozen history boundary.
+  if (
+    options?.stepConfig?.archivePermission !== archivePermission ||
+    (!options.stepConfig.rolloverScope && typeof measure !== "function")
+  ) {
+    return legacyCut(messages, inputBudget, preserveRecentPercent, maxBoundary);
+  }
+  return activeCut(messages, frozen, inputBudget, preserveRecentPercent, minRetainedMessages);
 }
 
 const SCHEMA: EngineConfigField[] = [
@@ -438,13 +443,45 @@ function digestPrefix(messages: MessageLike[], count: number) {
   return hash.digest("hex");
 }
 
-function materialize(
-  messages: MessageLike[],
-  boundary: number,
-  options?: CompressionEngineApplyOptions,
-  previous?: Cut
+function storeSections(
+  unit: ArchiveUnit,
+  sections: string[],
+  preview: string,
+  options?: CompressionEngineApplyOptions
 ) {
-  const candidates = messages.slice(0, boundary) as MessageLike[];
+  const markers: MessageLike[] = [];
+  for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+    const section = sections[sectionIndex];
+    const stored = tryStoreBlock(section, options?.principalId, {
+      source: "compression",
+      contentType:
+        unit.kind === "special"
+          ? "application/json; purpose=append-preserving-message-block"
+          : "text/plain; purpose=append-preserving-history-section",
+    });
+    if (!stored.stored) continue;
+    const sectionLabel =
+      sections.length > 1 ? `Section ${sectionIndex + 1}/${sections.length}. ` : "";
+    const sectionPreviewText = sections.length > 1 ? sectionPreview(section) : preview;
+    if (
+      options?.principalId &&
+      options.stepConfig?.archivePermission === archivePermission &&
+      unit.kind === "exchange"
+    )
+      indexReference(options.principalId, stored.hash, section, sectionPreviewText);
+    const detail = `\n${sectionLabel}Preview: ${sectionPreviewText}`;
+    const source = responseInputIndex(unit.messages[0]);
+    markers.push({
+      ...(source === undefined
+        ? {}
+        : { [ROLLOVER_REPLACEMENT]: { start: source, count: unit.messages.length } }),
+      role: "assistant",
+      content: `${buildArchiveMarker(stored.hash, section.length)}${detail}`,
+    });
+  }
+  return markers;
+}
+function archiveMarkers(candidates: MessageLike[], options?: CompressionEngineApplyOptions) {
   const minArchiveChars = readBoundedInteger(
     options?.stepConfig?.["minArchiveChars"],
     DEFAULT_APPEND_PRESERVING_CCR_CONFIG.minArchiveChars,
@@ -467,52 +504,21 @@ function materialize(
       unit.kind === "special"
         ? [archivedText]
         : splitArchiveSections(archivedText, maxArchiveSectionChars);
-    const markers: MessageLike[] = [];
-    for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
-      const section = sections[sectionIndex];
-      const stored = tryStoreBlock(section, options?.principalId, {
-        source: "compression",
-        contentType:
-          unit.kind === "special"
-            ? "application/json; purpose=append-preserving-message-block"
-            : "text/plain; purpose=append-preserving-history-section",
-      });
-      if (!stored.stored) continue;
-      const sectionLabel =
-        sections.length > 1 ? `Section ${sectionIndex + 1}/${sections.length}. ` : "";
-      const sectionPreviewText = sections.length > 1 ? sectionPreview(section) : preview;
-      if (
-        options?.principalId &&
-        options.stepConfig?.archivePermission === archivePermission &&
-        unit.kind === "exchange"
-      )
-        indexReference(options.principalId, stored.hash, section, sectionPreviewText);
-      const detail = `\n${sectionLabel}Preview: ${sectionPreviewText}`;
-      const source = responseInputIndex(unit.messages[0]);
-      markers.push({
-        ...(source === undefined
-          ? {}
-          : { [ROLLOVER_REPLACEMENT]: { start: source, count: unit.messages.length } }),
-        role: "assistant",
-        content: `${buildArchiveMarker(stored.hash, section.length)}${detail}`,
-      });
-    }
+    const markers = storeSections(unit, sections, preview, options);
     // Never replace an exchange partially: an omitted section would make the
     // ordered archive lossy even though the remaining markers are valid.
     if (markers.length === sections.length) {
       markersByStart.set(start, { count: unit.messages.length, markers });
     }
   }
-  if (!markersByStart.size) return null;
-
-  // Count successful batches, never individual sections, retries or turns.
-  const added = [...markersByStart.keys()].some((i) => i >= (previous?.count ?? 0));
-  let batches = (previous?.batches ?? 0) + (added ? 1 : 0);
-  let sealed = previous?.sealed ?? [];
-  if (batches >= PACK_AFTER) {
-    sealed = [...sealed, boundary];
-    batches = 0;
-  }
+  return markersByStart;
+}
+function renderGroups(
+  messages: MessageLike[],
+  markersByStart: ReturnType<typeof archiveMarkers>,
+  sealed: readonly number[],
+  options?: CompressionEngineApplyOptions
+) {
   const newMessages: MessageLike[] = [];
   let group = 0;
   const lines: string[] = [];
@@ -544,9 +550,111 @@ function materialize(
   }
 
   flush();
-  return { messages: injectRolloverInstruction(newMessages), sealed, batches };
+  return injectRolloverInstruction(newMessages);
 }
+function materialize(
+  messages: MessageLike[],
+  boundary: number,
+  options?: CompressionEngineApplyOptions,
+  previous?: Cut
+) {
+  const candidates = messages.slice(0, boundary) as MessageLike[];
+  const markersByStart = archiveMarkers(candidates, options);
+  if (!markersByStart.size) return null;
 
+  // Count successful batches, never individual sections, retries or turns.
+  const added = [...markersByStart.keys()].some((i) => i >= (previous?.count ?? 0));
+  let batches = (previous?.batches ?? 0) + (added ? 1 : 0);
+  let sealed = previous?.sealed ?? [];
+  if (batches >= PACK_AFTER) {
+    sealed = [...sealed, boundary];
+    batches = 0;
+  }
+  return { messages: renderGroups(messages, markersByStart, sealed, options), sealed, batches };
+}
+function sessionCut(options?: CompressionEngineApplyOptions) {
+  const config = options?.stepConfig;
+  const scope =
+    config?.archivePermission === archivePermission && typeof config.rolloverScope === "string"
+      ? createHash("sha256")
+          .update(
+            JSON.stringify([
+              config.rolloverScope,
+              config.minArchiveChars,
+              config.maxArchiveSectionChars,
+            ])
+          )
+          .digest("hex")
+      : undefined;
+  const previous = scope ? cuts.get(scope) : undefined;
+  const guard =
+    config?.archivePermission === archivePermission && typeof config.checkHeadroom === "function"
+      ? config.checkHeadroom
+      : undefined;
+  return { scope, previous, guard };
+}
+function replay(
+  messages: MessageLike[],
+  previous: Cut | undefined,
+  options?: CompressionEngineApplyOptions
+) {
+  let frozen = 0;
+  let projected: MessageLike[] | null = null;
+  if (
+    previous &&
+    previous.count < messages.length &&
+    messages[previous.count]?.role === "user" &&
+    digestPrefix(messages, previous.count) === previous.digest
+  ) {
+    frozen = previous.count;
+    projected = materialize(messages, frozen, options, previous)?.messages ?? null;
+    if (!projected) frozen = 0;
+  }
+  return { frozen, projected };
+}
+function protectUnits(messages: MessageLike[], boundary: number, frozen: number) {
+  if (boundary > frozen) {
+    for (const { start, unit } of buildArchiveUnits(messages)) {
+      if (start < boundary && boundary < start + unit.messages.length) {
+        boundary = start;
+        break;
+      }
+    }
+  }
+  return boundary;
+}
+function rememberCut(scope: string, cut: Cut) {
+  cuts.delete(scope);
+  cuts.set(scope, cut);
+  if (cuts.size > 512) cuts.delete(cuts.keys().next().value!);
+}
+function advance(
+  body: Record<string, unknown>,
+  messages: MessageLike[],
+  boundary: number,
+  options: CompressionEngineApplyOptions | undefined,
+  previous: Cut | undefined,
+  { scope, guard }: ReturnType<typeof sessionCut>
+) {
+  const updated = materialize(messages, boundary, options, previous);
+  if (updated) {
+    const projected = updated.messages;
+    const cut: Cut = {
+      count: boundary,
+      digest: digestPrefix(messages, boundary),
+      batches: updated.batches,
+      sealed: updated.sealed,
+    };
+    const accepted =
+      !guard ||
+      guard({ ...body, messages: projected }, (tokens: number) => {
+        cut.saturatedAt = tokens;
+      });
+    if (scope && accepted) rememberCut(scope, cut);
+    return projected;
+  }
+  return null;
+}
 export const appendPreservingCcrEngine: CompressionEngine = {
   id: ENGINE_ID,
   name: "Append-Preserving CCR",
@@ -567,77 +675,26 @@ export const appendPreservingCcrEngine: CompressionEngine = {
   },
 
   apply(body: Record<string, unknown>, options?: CompressionEngineApplyOptions): CompressionResult {
-    if (options?.config?.grevCachingEnabled === false)
-      return { body, compressed: false, stats: null };
     const messages = body["messages"];
     if (!Array.isArray(messages)) return { body, compressed: false, stats: null };
 
-    const config = options?.stepConfig;
-    const scope =
-      config?.archivePermission === archivePermission && typeof config.rolloverScope === "string"
-        ? createHash("sha256")
-            .update(
-              JSON.stringify([
-                config.rolloverScope,
-                config.minArchiveChars,
-                config.maxArchiveSectionChars,
-              ])
-            )
-            .digest("hex")
-        : undefined;
-    const previous = scope ? cuts.get(scope) : undefined;
-    const guard =
-      config?.archivePermission === archivePermission && typeof config.checkHeadroom === "function"
-        ? config.checkHeadroom
-        : undefined;
-    let frozen = 0;
-    let projected: MessageLike[] | null = null;
-    if (
-      previous &&
-      previous.count < messages.length &&
-      messages[previous.count]?.role === "user" &&
-      digestPrefix(messages, previous.count) === previous.digest
-    ) {
-      frozen = previous.count;
-      projected = materialize(messages, frozen, options, previous)?.messages ?? null;
-      if (!projected) frozen = 0;
-    }
+    const session = sessionCut(options);
+    const { scope, previous, guard } = session;
+    const prior = replay(messages, previous, options);
+    const { frozen } = prior;
+    let { projected } = prior;
     // Check the actual compacted prompt. Compute the whole-turn tail from the
     // original transcript so the cut remains in the client's coordinate system.
     const effective = projected ? { ...body, messages: projected } : body;
     let boundary = resolveArchiveBoundary(effective, messages, options, frozen);
-    if (boundary > frozen) {
-      for (const { start, unit } of buildArchiveUnits(messages)) {
-        if (start < boundary && boundary < start + unit.messages.length) {
-          boundary = start;
-          break;
-        }
-      }
-    }
+    boundary = protectUnits(messages, boundary, frozen);
     // An actual post-cut receipt can reveal saturation even if the
     // calibrated estimate missed it. Re-evaluate against the current budget.
     const exhausted = frozen && previous?.saturatedAt && guard && !guard(previous.saturatedAt);
     if (!exhausted && boundary > frozen) {
-      const updated = materialize(messages, boundary, options, frozen ? previous : undefined);
-      if (updated) {
-        projected = updated.messages;
-        const cut: Cut = {
-          count: boundary,
-          digest: digestPrefix(messages, boundary),
-          batches: updated.batches,
-          sealed: updated.sealed,
-        };
-        const accepted =
-          !guard ||
-          guard({ ...body, messages: projected }, (tokens: number) => {
-            cut.saturatedAt = tokens;
-          });
-        if (scope && accepted) {
-          cuts.delete(scope);
-          cuts.set(scope, cut);
-          if (cuts.size > 512) cuts.delete(cuts.keys().next().value!);
-        }
-      }
+      projected =
+        advance(body, messages, boundary, options, frozen ? previous : undefined, session) ??
+        projected;
     } else if (scope && previous && frozen) {
       cuts.delete(scope);
       cuts.set(scope, previous);
@@ -670,3 +727,16 @@ export const appendPreservingCcrEngine: CompressionEngine = {
 };
 
 export { resetCcrStore, retrieveBlock } from "../ccr/index.ts";
+
+function measureProjection(
+  body: Record<string, unknown>,
+  frozen: number,
+  options?: CompressionEngineApplyOptions
+) {
+  const measure = options?.stepConfig?.measureWindow;
+  const projectedTokens =
+    options?.stepConfig?.archivePermission === archivePermission && typeof measure === "function"
+      ? measure(body, frozen > 0)
+      : estimateCompressionTokens(body);
+  return { measure, projectedTokens };
+}

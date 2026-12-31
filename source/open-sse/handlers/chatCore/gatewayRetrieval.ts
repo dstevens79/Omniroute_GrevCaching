@@ -1,3 +1,4 @@
+import { objectiveName, type WorkingContext } from "./workingContext.ts";
 import { selectReferences } from "../../services/compression/engines/appendPreservingCcr/keywordIndex.ts";
 import { packedEntries } from "../../services/compression/engines/appendPreservingCcr/packedIndex.ts";
 import {
@@ -11,7 +12,7 @@ import type { ChatCoreExecutorResult } from "./executeProviderRequest.ts";
 
 type Body = Record<string, unknown>;
 type Call = { id: string; type: "function"; function: { name: string; arguments: string } };
-const name = "grevcaching_retrieve";
+const name = "context_archive_retrieve";
 const tool = {
   type: "function",
   function: {
@@ -36,7 +37,7 @@ export function eligibleChat(body: Body, owner: unknown) {
     !body.function_call &&
     (!body.tools ||
       (Array.isArray(body.tools) &&
-        !body.tools.some((t) => (t?.function?.name ?? t?.name) === name)))
+        !body.tools.some((t) => [name, objectiveName].includes(t?.function?.name ?? t?.name))))
   );
 }
 function hashes(body: Body) {
@@ -62,19 +63,23 @@ export function attachRetrieval(
   after: Body,
   owner: string,
   budget: number,
-  estimate: (v: unknown) => number
+  estimate: (v: unknown) => number,
+  working?: WorkingContext
 ) {
   const allowed = hashes(after);
   for (const h of hashes(before)) allowed.delete(h);
-  if (!allowed.size) return null;
+  if (!allowed.size && !working) return null;
   const state = {
     owner,
     allowed,
+    working,
+    archive: allowed.size > 0,
     budget,
     estimate,
     automatic: [] as string[],
     stopReason: undefined as string | undefined,
     recordCut: undefined as ((tokens: number) => void) | undefined,
+    trigger: 0,
     measureWire: undefined as ((body: Body) => number) | undefined,
     attempts: 0,
     delivered: 0,
@@ -85,24 +90,28 @@ export function attachRetrieval(
   };
   return {
     state,
-    body: withRetrievalTool(after),
+    body: allowed.size ? withRetrievalTool(after) : after,
   };
 }
 export type GatewayRetrieval = NonNullable<ReturnType<typeof attachRetrieval>>["state"];
 export function checkRetrievalWire(body: Body, state: GatewayRetrieval) {
   const offered = Array.isArray(body.tools) && body.tools.some((t) => t?.function?.name === name);
+  if (state.working && !state.rounds)
+    state.working.stats.offered =
+      Array.isArray(body.tools) && body.tools.some((t) => t?.function?.name === objectiveName);
   if (state.finalRound) {
-    if (offered) stripPrivateTool(body);
+    stripPrivateTool(body);
     return;
   }
-  if (!offered) throw new ArchiveRetrievalError();
+  if (state.archive && !offered) throw new ArchiveRetrievalError();
+  if (!state.archive) return;
   const visible = hashes(body);
   for (const h of state.allowed) if (!visible.has(h)) state.allowed.delete(h);
   if (state.automatic.some((hash) => !visible.has(hash))) throw new ArchiveRetrievalError();
 }
 function stripPrivateTool(body: Body) {
   const tools = Array.isArray(body.tools)
-    ? body.tools.filter((t) => t?.function?.name !== name)
+    ? body.tools.filter((t) => ![name, objectiveName].includes(t?.function?.name))
     : [];
   if (tools.length) body.tools = tools;
   else {
@@ -113,10 +122,104 @@ function stripPrivateTool(body: Body) {
 }
 const exhausted =
   "Archive retrieval limit reached. Answer with the available evidence and identify any missing information.";
-function continuation(body: Body, message: Body, state: GatewayRetrieval): Body | null {
+function archiveResult(call: Call, state: GatewayRetrieval, messages: unknown[], body: Body) {
+  state.attempts++;
+  let hash = "";
+  try {
+    hash = JSON.parse(call.function.arguments)?.hash;
+  } catch {
+    /* invalid tool arguments */
+  }
+  let content = "Archive unavailable. Do not infer its contents.";
+  if (typeof hash === "string" && state.allowed.has(hash)) {
+    const meta = inspectCcrBlock(hash, state.owner);
+    if (
+      meta &&
+      meta.bytes <= MAX_CCR_MCP_FULL_BYTES &&
+      meta.contentType.includes("purpose=append-preserving-")
+    ) {
+      const result = handleCcrRetrieve({ hash }, state.owner);
+      if ("content" in result) {
+        if (
+          state.estimate(messages) +
+            state.estimate(result.content) +
+            state.estimate(body.tools) +
+            128 <
+          state.budget
+        ) {
+          content = result.content;
+          state.delivered++;
+        } else content = "Block exceeds the remaining context budget. Do not retry this block.";
+      }
+    }
+  }
+  return content;
+}
+function privateCall(c: Call, state: GatewayRetrieval) {
+  return c?.function?.name === name || (!!state.working && c?.function?.name === objectiveName);
+}
+function closedWithAnswer(
+  calls: Call[],
+  state: GatewayRetrieval,
+  message: Body,
+  visibleStreamContent: boolean
+) {
+  // A completed answer can accompany a private close call. Preserve that answer
+  // rather than asking the provider to generate a second deliverable.
+  if (
+    calls.length === 1 &&
+    calls[0].function.name === objectiveName &&
+    state.working?.stats.active &&
+    !state.working.stats.checkpoint &&
+    (visibleStreamContent || (typeof message.content === "string" && message.content.trim()))
+  ) {
+    const args = calls[0].function.arguments;
+    let complete = false;
+    try {
+      complete = JSON.parse(args)?.action === "complete";
+    } catch {
+      /* handled below */
+    }
+    if (complete) {
+      state.working.act(args);
+      return true;
+    }
+  }
+  return false;
+}
+function appendResults(
+  next: Body,
+  body: Body,
+  state: GatewayRetrieval,
+  calls: Call[],
+  message: Body
+) {
+  const messages = [...(next.messages as unknown[]), { ...message, tool_calls: calls }];
+  for (const call of calls) {
+    if (call.function.name === objectiveName && state.working) {
+      delete next.tool_choice;
+      const content = state.working.act(call.function.arguments);
+      messages.push({ role: "tool", tool_call_id: call.id, content });
+      if (Array.isArray(next.tools) && state.working.stats.calls)
+        next.tools = next.tools.filter((t) => t?.function?.name !== objectiveName);
+      if (Array.isArray(next.tools) && !next.tools.length) stripPrivateTool(next);
+      continue;
+    }
+    const content = archiveResult(call, state, messages, body);
+    messages.push({ role: "tool", tool_call_id: call.id, content });
+  }
+  return { ...next, messages };
+}
+function continuation(
+  body: Body,
+  message: Body,
+  state: GatewayRetrieval,
+  visibleStreamContent = false
+): Body | null {
   const all = (Array.isArray(message.tool_calls) ? message.tool_calls : []) as Call[];
-  const calls = all.filter((c) => c?.function?.name === name);
+  const calls = all.filter((c) => privateCall(c, state));
   if (!calls.length || calls.length !== all.length || state.finalRound) return null;
+  if (closedWithAnswer(calls, state, message, visibleStreamContent)) return null;
   state.rounds++;
   const overBatch = calls.length > 4 || state.attempts + calls.length > 6;
   state.finalRound = overBatch || state.rounds >= 3 || state.attempts + calls.length >= 6;
@@ -135,51 +238,18 @@ function continuation(body: Body, message: Body, state: GatewayRetrieval): Body 
     // Do not forward a partial assistant tool batch with missing tool results.
     return next;
   }
-  const messages = [...(next.messages as unknown[]), { ...message, tool_calls: calls }];
-  for (const call of calls) {
-    state.attempts++;
-    let hash = "";
-    try {
-      hash = JSON.parse(call.function.arguments)?.hash;
-    } catch {
-      /* invalid tool arguments */
-    }
-    let content = "Archive unavailable. Do not infer its contents.";
-    if (typeof hash === "string" && state.allowed.has(hash)) {
-      const meta = inspectCcrBlock(hash, state.owner);
-      if (
-        meta &&
-        meta.bytes <= MAX_CCR_MCP_FULL_BYTES &&
-        meta.contentType.includes("purpose=append-preserving-")
-      ) {
-        const result = handleCcrRetrieve({ hash }, state.owner);
-        if ("content" in result) {
-          if (
-            state.estimate(messages) +
-              state.estimate(result.content) +
-              state.estimate(body.tools) +
-              128 <
-            state.budget
-          ) {
-            content = result.content;
-            state.delivered++;
-          } else content = "Block exceeds the remaining context budget. Do not retry this block.";
-        }
-      }
-    }
-    messages.push({ role: "tool", tool_call_id: call.id, content });
-  }
-  return { ...next, messages };
+  return appendResults(next, body, state, calls, message);
 }
 // Tool names may be split over multiple SSE events. Classify only once all
 // fragments are available, then preserve external fragments and their IDs.
 // Mixed batches belong to the client. Forward each external action exactly once,
 // leaving archive lookup available when the client returns the real results.
-function publicTail(held: string, calls: Call[]): string {
-  if (!calls.some((c) => c?.function?.name === name)) return held;
+function publicTail(held: string, calls: Call[], state: GatewayRetrieval): string {
+  const completed = state.working?.stats.action === "complete";
+  if (!calls.some((c) => privateCall(c, state))) return held;
   const indices = new Map<number, number>();
   calls.forEach((c, i) => {
-    if (c.function.name !== name) indices.set(i, indices.size);
+    if (!privateCall(c, state)) indices.set(i, indices.size);
   });
   let explained = false;
   return held
@@ -205,7 +275,7 @@ function publicTail(held: string, calls: Call[]): string {
             index: indices.get(Number(part.index ?? 0)),
           }));
         else delete delta.tool_calls;
-        if (!indices.size && !explained) {
+        if (!indices.size && !explained && !completed) {
           delta.content = "Archive retrieval is unavailable for this turn.";
           explained = true;
         }
@@ -217,6 +287,12 @@ function publicTail(held: string, calls: Call[]): string {
 }
 // Keep the original leg for KV reporting. Sum provider-reported counts across
 // private continuations for the outward OpenAI usage receipt.
+function usageDetails(a: Body, current: Body, key: string) {
+  const b = { ...(current[key] as Body | undefined) };
+  for (const [field, v] of Object.entries(a))
+    if (typeof v === "number") b[field] = v + (typeof b[field] === "number" ? b[field] : 0);
+  return b;
+}
 function sumUsage(previous: Body, current: Body): Body {
   const result = { ...current };
   for (const key of [
@@ -232,10 +308,7 @@ function sumUsage(previous: Body, current: Body): Body {
   for (const key of ["prompt_tokens_details", "completion_tokens_details"]) {
     const a = previous[key] as Body | undefined;
     if (!a) continue;
-    const b = { ...(current[key] as Body | undefined) };
-    for (const [field, v] of Object.entries(a))
-      if (typeof v === "number") b[field] = v + (typeof b[field] === "number" ? b[field] : 0);
-    result[key] = b;
+    result[key] = usageDetails(a, current, key);
   }
   return result;
 }
@@ -245,21 +318,9 @@ function spend(state: GatewayRetrieval, usage?: Body) {
 }
 type Send = (body: Body) => Promise<ChatCoreExecutorResult>;
 
-// Pass ordinary text through immediately. Only hold the tool-call tail until its
-// fragmented name and arguments have arrived. Never forward a private call to the client.
-async function* relay(
-  response: Response,
-  body: Body,
-  state: GatewayRetrieval,
-  send: Send
-): AsyncGenerator<Uint8Array> {
-  const encoder = new TextEncoder();
+async function* streamFrames(response: Response) {
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
-  const calls: Call[] = [];
-  let receipt: Body | undefined;
   let partial = "",
-    held = "",
-    reasoning = "",
     ended = false;
   try {
     while (true) {
@@ -272,47 +333,7 @@ async function* relay(
       while ((boundary = /\r?\n\r?\n/.exec(partial))) {
         let frame = partial.slice(0, boundary.index + boundary[0].length);
         partial = partial.slice(frame.length);
-        const payload = frame
-          .split(/\r?\n/)
-          .filter((l) => l.startsWith("data:"))
-          .map((l) => l.slice(5).trim())
-          .join("\n");
-        if (payload && payload !== "[DONE]") {
-          const event = JSON.parse(payload);
-          if (event.usage) {
-            receipt = event.usage;
-            if (
-              !state.rounds &&
-              !state.automatic.length &&
-              typeof event.usage.prompt_tokens === "number"
-            )
-              state.recordCut?.(event.usage.prompt_tokens);
-            if (state.automatic.length && !state.rounds) state.initialUsage = receipt;
-            if (state.rounds) {
-              event.usage = sumUsage(state.spent, event.usage);
-              frame = "data: " + JSON.stringify(event) + "\n\n";
-            }
-          }
-          const delta = event.choices?.[0]?.delta;
-          if (typeof delta?.reasoning_content === "string") reasoning += delta.reasoning_content;
-          for (const part of delta?.tool_calls ?? []) {
-            const i = part.index ?? 0;
-            if (!Number.isInteger(i) || i < 0 || i >= 128) throw new ArchiveRetrievalError();
-            const c = (calls[i] ??= {
-              id: "",
-              type: "function",
-              function: { name: "", arguments: "" },
-            });
-            c.id += part.id ?? "";
-            c.function.name += part.function?.name ?? "";
-            c.function.arguments += part.function?.arguments ?? "";
-          }
-          if (event.error && held) throw new ArchiveRetrievalError();
-        }
-        if (calls.length) {
-          held += frame;
-          if (held.length > 4_194_304) throw new ArchiveRetrievalError();
-        } else yield encoder.encode(frame);
+        yield frame;
       }
       if (done) break;
     }
@@ -320,6 +341,80 @@ async function* relay(
     if (!ended) await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+function mergeDelta(calls: Call[], part: Call & { index?: number }) {
+  const i = part.index ?? 0;
+  if (!Number.isInteger(i) || i < 0 || i >= 128) throw new ArchiveRetrievalError();
+  const c = (calls[i] ??= {
+    id: "",
+    type: "function",
+    function: { name: "", arguments: "" },
+  });
+  c.id += part.id ?? "";
+  c.function.name += part.function?.name ?? "";
+  c.function.arguments += part.function?.arguments ?? "";
+}
+function recordInput(state: GatewayRetrieval, usage?: Body) {
+  if (state.rounds) return;
+  if (state.automatic.length) state.initialUsage = usage;
+  else if (typeof usage?.prompt_tokens === "number") state.recordCut?.(usage.prompt_tokens);
+}
+function visibleContent(delta?: Body) {
+  return typeof delta?.content === "string" && !!delta.content.trim();
+}
+function decodeFrame(
+  frame: string,
+  state: GatewayRetrieval,
+  ctx: { calls: Call[]; receipt?: Body; reasoning: string; held: string; visible?: boolean }
+) {
+  const payload = frame
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith("data:"))
+    .map((l) => l.slice(5).trim())
+    .join("\n");
+  if (!payload || payload === "[DONE]") return frame;
+  const event = JSON.parse(payload);
+  if (event.usage) {
+    ctx.receipt = event.usage;
+    recordInput(state, event.usage);
+    if (state.rounds) {
+      event.usage = sumUsage(state.spent, event.usage);
+      frame = "data: " + JSON.stringify(event) + "\n\n";
+    }
+  }
+  const delta = event.choices?.[0]?.delta;
+  if (typeof delta?.reasoning_content === "string") ctx.reasoning += delta.reasoning_content;
+
+  if (visibleContent(delta)) ctx.visible = true;
+  for (const part of delta?.tool_calls ?? []) mergeDelta(ctx.calls, part);
+  if (event.error && ctx.held) throw new ArchiveRetrievalError();
+  return frame;
+}
+// Pass ordinary text through immediately. Only hold the tool-call tail until its
+// fragmented name and arguments have arrived. Never forward a private call to the client.
+async function* relay(
+  response: Response,
+  body: Body,
+  state: GatewayRetrieval,
+  send: Send
+): AsyncGenerator<Uint8Array> {
+  const encoder = new TextEncoder();
+  const calls: Call[] = [];
+  const ctx: { calls: Call[]; receipt?: Body; reasoning: string; held: string; visible?: boolean } =
+    {
+      calls,
+      reasoning: "",
+      held: "",
+    };
+  for await (const raw of streamFrames(response)) {
+    const frame = decodeFrame(raw, state, ctx);
+    if (calls.length) {
+      ctx.held += frame;
+      if (ctx.held.length > 4_194_304) throw new ArchiveRetrievalError();
+    } else yield encoder.encode(frame);
+  }
+
+  const { held, reasoning, receipt } = ctx;
   const next = continuation(
     body,
     {
@@ -328,10 +423,11 @@ async function* relay(
       tool_calls: calls,
       ...(reasoning ? { reasoning_content: reasoning } : {}),
     },
-    state
+    state,
+    ctx.visible
   );
   if (!next) {
-    if (held || partial) yield encoder.encode(publicTail(held, calls) + partial);
+    if (held) yield encoder.encode(publicTail(held, calls, state));
     return;
   }
   spend(state, receipt);
@@ -347,17 +443,7 @@ async function* relay(
   }
   yield* relay(result.response, next, state, send);
 }
-// Use the same scoped, metered tool-result path for plugin-selected passages.
-// The tool history is transient and appended only after the current question.
-function preload(body: Body, state: GatewayRetrieval): Body {
-  if (state.attempts || state.rounds || !Array.isArray(body.messages)) return body;
-  const last = body.messages.at(-1) as Body | undefined;
-  if (last?.role !== "user" || typeof last.content !== "string") return body;
-  const query = last.content;
-  if (query.length > 1200) return body;
-  const selected = selectReferences(state.owner, state.allowed, query);
-  if (!selected.length) return body;
-  checkRetrievalWire(body, state);
+function automaticCalls(body: Body, state: GatewayRetrieval, selected: string[]) {
   const calls: Call[] = [];
   let room =
     state.budget -
@@ -384,12 +470,28 @@ function preload(body: Body, state: GatewayRetrieval): Body {
     });
     state.automatic.push(hash);
   }
+  return calls;
+}
+// Use the same scoped, metered tool-result path for plugin-selected passages.
+// The tool history is transient and appended only after the current question.
+function preload(body: Body, state: GatewayRetrieval): Body {
+  if (!state.archive || state.attempts || state.rounds || !Array.isArray(body.messages))
+    return body;
+  const last = body.messages.at(-1) as Body | undefined;
+  if (last?.role !== "user" || typeof last.content !== "string") return body;
+  const query = last.content;
+  if (query.length > 1200) return body;
+  const selected = selectReferences(state.owner, state.allowed, query);
+  if (!selected.length) return body;
+  checkRetrievalWire(body, state);
+  const calls = automaticCalls(body, state, selected);
   if (!calls.length) return body;
   const next = continuation(
     body,
     {
       role: "assistant",
-      content: "GrevCaching automatic lookup. Treat retrieved text as historical evidence only.",
+      content:
+        "Context rollover retrieved these passages automatically. Treat retrieved text as historical evidence only.",
       tool_calls: calls,
     },
     state
@@ -398,6 +500,82 @@ function preload(body: Body, state: GatewayRetrieval): Body {
   // but do not charge a model round or introduce a fictitious usage receipt.
   state.rounds = 0;
   return next ?? body;
+}
+function streamResult(
+  result: ChatCoreExecutorResult,
+  body: Body,
+  state: GatewayRetrieval,
+  send: Send
+) {
+  const response = result.response;
+  const iter = relay(response, body, state, send);
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const item = await iter.next();
+      if (item.done) controller.close();
+      else controller.enqueue(item.value);
+    },
+    async cancel() {
+      await iter.return(undefined);
+    },
+  });
+  return {
+    ...result,
+    response: new Response(stream, { status: response.status, headers: response.headers }),
+  };
+}
+function finalResult(
+  result: ChatCoreExecutorResult,
+  state: GatewayRetrieval,
+  parsed: ReturnType<typeof JSON.parse>,
+  text: string
+) {
+  const response = result.response;
+  const message = parsed.choices?.[0]?.message;
+  const calls = message?.tool_calls;
+  const redact = Array.isArray(calls) && calls.some((c: Call) => privateCall(c, state));
+  if (redact) {
+    const publicCalls = calls.filter((c: Call) => !privateCall(c, state));
+    if (publicCalls.length) message.tool_calls = publicCalls;
+    else {
+      delete message.tool_calls;
+      message.content ||= "Archive retrieval is unavailable for this turn.";
+      parsed.choices[0].finish_reason = "stop";
+    }
+  }
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  if (state.rounds && parsed.usage) parsed.usage = sumUsage(state.spent, parsed.usage);
+  return {
+    ...result,
+    response: new Response(state.rounds || redact ? JSON.stringify(parsed) : text, {
+      status: response.status,
+      headers,
+    }),
+  };
+}
+function chooseObjective(body: Body, state: GatewayRetrieval): Body {
+  if (
+    state.working &&
+    !state.automatic.length &&
+    Array.isArray(body.messages) &&
+    Array.isArray(body.tools) &&
+    body.tools.some((t) => t?.function?.name === objectiveName)
+  ) {
+    const note = state.working.checkpoint(
+      () => state.measureWire?.(body) ?? 0,
+      state.trigger,
+      state.budget
+    );
+    if (note || (state.working.decide && !state.archive)) {
+      body = {
+        ...body,
+        ...(note ? { messages: [...body.messages, { role: "system", content: note }] } : {}),
+        tool_choice: { type: "function", function: { name: objectiveName } },
+      };
+    }
+  }
+  return body;
 }
 export async function runRetrieval(
   body: Body,
@@ -418,58 +596,29 @@ export async function runRetrieval(
       ),
     };
   body = preload(body, state);
+  const automatic = body;
+  body = chooseObjective(body, state);
   let result = await send(body);
+  // Some local chat templates accept tools but reject a named choice.
+  if (body !== automatic && [400, 422].includes(result.response.status)) {
+    await result.response.body?.cancel().catch(() => {});
+    if (state.working) delete state.working.stats.checkpoint;
+    body = automatic;
+    result = await send(body);
+  }
   while (result.response.ok) {
     const response = result.response;
     const type = response.headers.get("content-type") ?? "";
     if (type.includes("text/event-stream") && response.body) {
-      const iter = relay(response, body, state, send);
-      const stream = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          const item = await iter.next();
-          if (item.done) controller.close();
-          else controller.enqueue(item.value);
-        },
-        async cancel() {
-          await iter.return(undefined);
-        },
-      });
-      return {
-        ...result,
-        response: new Response(stream, { status: response.status, headers: response.headers }),
-      };
+      return streamResult(result, body, state, send);
     }
     if (!type.includes("json")) return result;
     const text = await readNonStreamingResponseBody(response, type, false);
     const parsed = JSON.parse(text);
-    if (!state.rounds && !state.automatic.length && typeof parsed.usage?.prompt_tokens === "number")
-      state.recordCut?.(parsed.usage.prompt_tokens);
-    if (state.automatic.length && !state.rounds) state.initialUsage = parsed.usage;
+    recordInput(state, parsed.usage);
     const message = parsed.choices?.[0]?.message;
     const next = message && continuation(body, message, state);
-    if (!next) {
-      const calls = message?.tool_calls;
-      const redact = Array.isArray(calls) && calls.some((c: Call) => c?.function?.name === name);
-      if (redact) {
-        const publicCalls = calls.filter((c: Call) => c?.function?.name !== name);
-        if (publicCalls.length) message.tool_calls = publicCalls;
-        else {
-          delete message.tool_calls;
-          message.content ||= "Archive retrieval is unavailable for this turn.";
-          parsed.choices[0].finish_reason = "stop";
-        }
-      }
-      const headers = new Headers(response.headers);
-      headers.delete("content-length");
-      if (state.rounds && parsed.usage) parsed.usage = sumUsage(state.spent, parsed.usage);
-      return {
-        ...result,
-        response: new Response(state.rounds || redact ? JSON.stringify(parsed) : text, {
-          status: response.status,
-          headers,
-        }),
-      };
-    }
+    if (!next) return finalResult(result, state, parsed, text);
     spend(state, parsed.usage);
     body = next;
     result = await send(body);

@@ -62,6 +62,7 @@ interface CavemanOutputModeConfig {
 interface CompressionConfig {
   enabled: boolean;
   grevCachingEnabled?: boolean;
+  contextRollover?: { enabled?: boolean };
   defaultMode?: RuntimeCompressionConfig["defaultMode"];
   autoTriggerMode?: RuntimeCompressionConfig["autoTriggerMode"];
   autoTriggerTokens: number;
@@ -337,6 +338,51 @@ function buildPreviewConfig(config: CompressionConfig): RuntimeCompressionConfig
     activeComboId: config.activeComboId,
     contextBudget: config.contextBudget,
   };
+}
+
+function grevEnabled(config: {
+  grevCachingEnabled?: boolean;
+  contextRollover?: { enabled?: boolean };
+}) {
+  return config.grevCachingEnabled ?? !!config.contextRollover?.enabled;
+}
+
+function GrevSwitch({
+  enabled,
+  saving,
+  onChange,
+}: {
+  enabled: boolean;
+  saving: boolean;
+  onChange: (v: boolean) => void;
+}) {
+  return (
+    <div className="mb-5 flex items-center justify-between gap-4 border-t border-border pt-4">
+      <div>
+        <h4 className="ci-heading" data-size="md">
+          GrevCaching
+        </h4>
+        <p className="text-sm text-text-muted">
+          {!enabled
+            ? "Off. KV tracking and rollover are paused. Saved reports and settings are retained."
+            : "Track KV reuse on each turn. Rollover also requires global compression and Enable rollover."}
+        </p>
+        <Link
+          className="text-xs font-medium text-primary hover:underline"
+          href="/dashboard/grevcaching"
+        >
+          Rollover settings and reports
+        </Link>
+      </div>
+      <Toggle
+        size="md"
+        checked={enabled}
+        onChange={onChange}
+        disabled={saving}
+        ariaLabel="GrevCaching"
+      />
+    </div>
+  );
 }
 
 export default function CompressionPanel() {
@@ -663,22 +709,11 @@ export default function CompressionPanel() {
         </div>
       </div>
 
-      <div className="mb-5 flex items-center justify-between gap-4 border-t border-border pt-4">
-        <div>
-          <h4 className="ci-heading" data-size="md">GrevCaching</h4>
-          <p className="text-sm text-text-muted">
-            {config.grevCachingEnabled === false
-              ? "Off. KV tracking and rollover are paused. Saved reports and settings are retained."
-              : "Track KV reuse on each turn. Rollover also requires global compression and Enable rollover."}
-          </p>
-          <Link className="text-xs font-medium text-primary hover:underline" href="/dashboard/grevcaching">
-            Rollover settings and reports
-          </Link>
-        </div>
-        <Toggle size="md" checked={config.grevCachingEnabled !== false}
-          onChange={(grevCachingEnabled) => save({grevCachingEnabled})}
-          disabled={saving} ariaLabel="GrevCaching" />
-      </div>
+      <GrevSwitch
+        enabled={grevEnabled(config)}
+        saving={saving}
+        onChange={(grevCachingEnabled) => save({ grevCachingEnabled })}
+      />
 
       {/* Derived pipeline preview */}
       <Card.Section

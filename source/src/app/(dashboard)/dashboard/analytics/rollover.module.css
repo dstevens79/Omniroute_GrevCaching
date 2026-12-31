@@ -612,3 +612,15 @@
   overflow: hidden;
   clip-path: inset(50%);
 }
+
+.modelName {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 16px;
+}
+.modelName span {
+  white-space: nowrap;
+  letter-spacing: normal;
+  font-weight: 550;
+}

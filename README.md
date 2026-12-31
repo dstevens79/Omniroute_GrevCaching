@@ -1,9 +1,12 @@
 # GrevCaching
 
-GrevCaching does two things for OmniRoute conversations.
+**1.0.5** is the current standalone release for OmniRoute 3.8.56 source installs. Run the same one-line command below for a fresh install or a direct upgrade from 1.0.3.
 
-1. **Preserves prior turns for 1:1 KV cache reuse.** With 50,000 tokens cached and 6,000 new tokens, the model only needs to process the new 6,000 if the server kept the cache. The dashboard shows how much it actually reused and reread.
+[1.0.4](https://github.com/cheaper-inference/OmniRoute/pull/24188) is reserved for upstream review of rollover and memory validation. The [1.0.5 follow-up](https://github.com/cheaper-inference/OmniRoute/pull/25184) adds working context and reporting. Neither PR needs to be merged to use the standalone installer.
+
+1. **Keeps the prefix stable for KV cache reuse.** With 50,000 tokens cached and 6,000 new tokens, the model only needs to process the new 6,000 if the server kept the cache. The dashboard shows how much it actually reused and reread.
 2. **Extends conversation history with CCR rollover.** At your chosen percentage of the input budget, GrevCaching replaces older exchanges with compact CCR tags. Recent messages stay in the window. The gateway gives the model a built-in tool to retrieve original text on demand.
+3. **Keeps the assignment in view.** On eligible llama-cpp chats, the model can register a goal and save progress. At rollover, the gateway brings the original request and latest checkpoint forward. It checks injected memories each turn so edits and deletions take effect on the next request.
 
 In overnight Qwen4 35B tests, effective history averaged roughly **15×** the model window and reached **15.99×**. The live prompt still fits the original limit.
 
@@ -37,7 +40,7 @@ The installer checks compatibility and backs up affected files in `.grevcaching`
 
 ## Set up
 
-1. In **Compression Settings**, turn on **GrevCaching**. Switching it off stops KV tracking and rollover while keeping reports and settings.
+1. In **Compression Settings**, turn on **GrevCaching**. Switching it off stops goal handling, KV tracking and rollover while keeping reports and settings.
 2. For rollover, enable global compression, set **Default mode** to **Off** and disable other compressors. CCR tagging and retrieval are built in.
 3. In **OmniProxy → GrevCaching**, enable rollover. Start with **Trigger 90%**, **Keep recent 10%** and **Minimum messages 2**. Select **Apply settings**.
 
@@ -45,7 +48,7 @@ The installer checks compatibility and backs up affected files in `.grevcaching`
 
 With 25,000 tokens of prior active conversation, **Keep recent 10%** targets 2,500 tokens. GrevCaching keeps complete turns, adds the current request and leaves earlier tags in place. A rollover can cause a KV reread.
 
-Automatic retrieval can add **up to three extra upstream calls per request**. [See how retention, retrieval and reporting work](docs/context-rollover.md).
+Private goal and retrieval calls share a limit of three continuation rounds. A rejected named tool choice may also trigger one retry. [See how retention, retrieval and reporting work](docs/context-rollover.md).
 
 ## Quick local test
 

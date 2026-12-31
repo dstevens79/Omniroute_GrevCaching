@@ -47,14 +47,12 @@ function setup(session: string) {
   };
   const run = (
     changes: Partial<Parameters<typeof grevPrefix>[2]> = {},
-    context: Partial<typeof scope> = {},
+    context: Partial<typeof scope> = {}
   ) =>
-    grevPrefix(
-      inject,
-      { ...scope, ...context },
-      { ...input, ...changes },
-      async () => ({ settings, revision }),
-    );
+    grevPrefix(inject, { ...scope, ...context }, { ...input, ...changes }, async () => ({
+      settings,
+      revision,
+    }));
   return { run, input, count: () => calls, update: () => (revision = "two") };
 }
 test("only injected context is pinned, preserving tool results and current options", async () => {

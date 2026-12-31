@@ -84,6 +84,41 @@ const clock = (at: number) =>
     second: "2-digit",
     hourCycle: "h23",
   });
+const columns = ["Time", "Active", "Reused", "Reread", "New", "Processed", "First token"];
+function processed(s: Sample) {
+  return s.prompt != null && s.cache != null && s.prompt >= s.cache ? s.prompt - s.cache : null;
+}
+function historyCells(s: Sample, t: ReturnType<typeof reuse>) {
+  const bar = contextBar(s);
+  const counts = processed(s);
+  const prior = t
+    ? (t.added == null ? "Rebuilt window · " : "Previous window · ") + fmt(t.prior) + " tokens"
+    : undefined;
+  return [
+    bar.rollover ? (
+      <span
+        key="active"
+        className={styles.activeSplit}
+        title={"Rollover + active context · " + fmt(bar.used) + " tokens total"}
+      >
+        {fmt(bar.rollover) + " + " + fmt(bar.active)}
+      </span>
+    ) : (
+      fmt(bar.active)
+    ),
+    <b title={prior} key="reuse">
+      {fmt(t?.reused ?? null)}
+      {t && <span className={reuseTone(t.rate)}>{percent(t.rate)}</span>}
+    </b>,
+    <b title={prior} key="read">
+      {fmt(t?.reread ?? null)}
+      {t && <span className={reuseTone(t.rate)}>{percent(100 - t.rate)}</span>}
+    </b>,
+    fmt(t?.added ?? null),
+    fmt(counts),
+    s.ttft == null ? "—" : s.ttft >= 1000 ? (s.ttft / 1000).toFixed(2) + " s" : fmt(s.ttft) + " ms",
+  ];
+}
 function History({ rows }: { rows: Sample[] }) {
   const groups = new Map<string, Sample[]>();
   for (const s of rows.slice(0, 20)) {
@@ -95,7 +130,6 @@ function History({ rows }: { rows: Sample[] }) {
   return (
     <>
       {Array.from(groups, ([key, group]) => {
-        const columns = ["Time", "Active", "Reused", "Reread", "New", "Processed", "First token"];
         return (
           <section key={key} className={styles.history} aria-label={key}>
             <div className={styles.model}>
@@ -116,45 +150,8 @@ function History({ rows }: { rows: Sample[] }) {
               </thead>
               <tbody>
                 {group.map((s, i) => {
-                  const t = reuse(s),
-                    bar = contextBar(s);
-                  const counts =
-                    s.prompt != null && s.cache != null && s.prompt >= s.cache
-                      ? s.prompt - s.cache
-                      : null;
-                  const prior = t
-                    ? (t.added == null ? "Rebuilt window · " : "Previous window · ") +
-                      fmt(t.prior) +
-                      " tokens"
-                    : undefined;
-                  const cells = [
-                    bar.rollover ? (
-                      <span
-                        key="active"
-                        className={styles.activeSplit}
-                        title={"Rollover + active context · " + fmt(bar.used) + " tokens total"}
-                      >
-                        {fmt(bar.rollover) + " + " + fmt(bar.active)}
-                      </span>
-                    ) : (
-                      fmt(bar.active)
-                    ),
-                    <b title={prior} key="reuse">
-                      {fmt(t?.reused ?? null)}
-                      {t && <span className={reuseTone(t.rate)}>{percent(t.rate)}</span>}
-                    </b>,
-                    <b title={prior} key="read">
-                      {fmt(t?.reread ?? null)}
-                      {t && <span className={reuseTone(t.rate)}>{percent(100 - t.rate)}</span>}
-                    </b>,
-                    fmt(t?.added ?? null),
-                    fmt(counts),
-                    s.ttft == null
-                      ? "—"
-                      : s.ttft >= 1000
-                        ? (s.ttft / 1000).toFixed(2) + " s"
-                        : fmt(s.ttft) + " ms",
-                  ];
+                  const t = reuse(s);
+                  const cells = historyCells(s, t);
                   return (
                     <tr key={s.at + "-" + i}>
                       <th scope="row" title={new Date(s.at).toLocaleString()}>
@@ -200,6 +197,28 @@ function segmentColor(index: number) {
   return segmentColors[index % segmentColors.length];
 }
 
+function sameArchive(s: Sample, previous: Sample) {
+  return !(
+    previous.originalChars !== s.originalChars ||
+    previous.referenceChars !== s.referenceChars ||
+    previous.blocks !== s.blocks ||
+    previous.limit !== s.limit
+  );
+}
+function stableSavings(s: Sample, rows: Sample[]) {
+  for (const previous of rows) {
+    if (previous.at > s.at || previous.chatKey !== s.chatKey) continue;
+    if (!sameArchive(s, previous)) break;
+    if (
+      previous.newReferences &&
+      previous.reason === "archived" &&
+      !previous.compacted &&
+      Math.abs(previous.reclaimed - s.reclaimed) <= 1
+    )
+      return previous.reclaimed;
+  }
+  return s.reclaimed;
+}
 // The engine measures the whole transcript before and after archival. This is
 // already cumulative, so adding successive samples would count old turns again.
 function archiveSavings(s: Sample, rows: Sample[]) {
@@ -207,30 +226,14 @@ function archiveSavings(s: Sample, rows: Sample[]) {
   if (s.compacted || s.reason !== "archived" || !Number.isFinite(s.reclaimed)) return null;
   // Keep the estimate stable between cuts despite whole-prompt token rounding.
   if (s.chatKey && s.newReferences === 0 && s.originalChars) {
-    for (const previous of rows) {
-      if (previous.at > s.at || previous.chatKey !== s.chatKey) continue;
-      if (
-        previous.originalChars !== s.originalChars ||
-        previous.referenceChars !== s.referenceChars ||
-        previous.blocks !== s.blocks ||
-        previous.limit !== s.limit
-      )
-        break;
-      if (
-        previous.newReferences &&
-        previous.reason === "archived" &&
-        !previous.compacted &&
-        Math.abs(previous.reclaimed - s.reclaimed) <= 1
-      )
-        return previous.reclaimed;
-    }
+    return stableSavings(s, rows);
   }
   return s.reclaimed;
 }
 
 // The API is newest first. Each window already represents its entire archive.
 // Only additive events (deliveries and KV work) are summed across turns.
-function archiveTotals(rows: Sample[], allChats: boolean) {
+function groupChats(rows: Sample[], allChats: boolean) {
   const chats = new Map<string, Sample[]>();
   for (const row of rows) {
     if (row.followup || (allChats && !row.chatKey)) continue;
@@ -239,6 +242,10 @@ function archiveTotals(rows: Sample[], allChats: boolean) {
     if (group) group.push(row);
     else chats.set(id, [row]);
   }
+  return chats;
+}
+function archiveTotals(rows: Sample[], allChats: boolean) {
+  const chats = groupChats(rows, allChats);
   let tags = 0,
     footprint = 0,
     saved = 0,
@@ -268,6 +275,126 @@ function archiveTotals(rows: Sample[], allChats: boolean) {
   };
 }
 
+type Archive = ReturnType<typeof archiveTotals>;
+function RetrievalStats({
+  rows,
+  archive,
+  allChats,
+}: {
+  rows: Sample[];
+  archive: Archive;
+  allChats: boolean;
+}) {
+  let attempts = 0,
+    delivered = 0;
+  for (const s of rows) {
+    attempts += s.gatewayAttempts ?? 0;
+    delivered += s.gatewayDelivered ?? 0;
+  }
+  const rate = attempts ? (100 * delivered) / attempts : null;
+  return (
+    <section aria-label="CCR retrieval">
+      <h4>
+        <Layers aria-hidden="true" />
+        CCR retrieval
+      </h4>
+      <div
+        className={styles.hero}
+        title="Delivery confirms that archive text reached the model. Answer accuracy is measured separately."
+      >
+        <svg
+          width="48"
+          height="48"
+          viewBox="0 0 52 52"
+          role="img"
+          aria-label={rate == null ? "No CCR lookups yet" : percent(rate) + " CCR delivery rate"}
+        >
+          <circle
+            cx="26"
+            cy="26"
+            r="21"
+            fill="none"
+            stroke="currentColor"
+            opacity=".14"
+            strokeWidth="6"
+          />
+          {delivered > 0 && (
+            <circle
+              cx="26"
+              cy="26"
+              r="21"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="6"
+              pathLength="100"
+              strokeDasharray={String(rate) + " 100"}
+              transform="rotate(-90 26 26)"
+            />
+          )}
+        </svg>
+        <div>
+          <strong>{percent(rate)}</strong>
+          <small>Delivery rate</small>
+        </div>
+      </div>
+      <dl>
+        <div>
+          <dt>{allChats ? "Latest tags" : "Live tags"}</dt>
+          <dd>{fmt(archive.tags)}</dd>
+        </div>
+        <div>
+          <dt>Lookups</dt>
+          <dd>{fmt(attempts)}</dd>
+        </div>
+        <div title={fmt(attempts - delivered) + " missed lookups"}>
+          <dt>Delivered</dt>
+          <dd>{fmt(delivered)}</dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
+function ArchiveStats({ archive, allChats }: { archive: Archive; allChats: boolean }) {
+  const estimate = (value: number | null) =>
+    value == null ? "—" : (value ? "≈" : "") + fmt(value);
+  return (
+    <section aria-label="Archive compression">
+      <h4>
+        <Database aria-hidden="true" />
+        Archive compression
+      </h4>
+      <div
+        className={styles.hero}
+        title="Estimated original tokens represented by the current rollover references"
+      >
+        <div>
+          <strong>{estimate(archive.stored)}</strong>
+          <small>Original tokens stored</small>
+        </div>
+      </div>
+      <dl>
+        <div>
+          <dt>Compression</dt>
+          <dd>{archive.ratio == null ? "—" : archive.ratio.toFixed(1) + "×"}</dd>
+        </div>
+        <div>
+          <dt>Space saved</dt>
+          <dd>{percent(archive.reduction)}</dd>
+        </div>
+        <div
+          title={
+            allChats
+              ? "Tokens occupied by rollover references across identified chats"
+              : "Active tokens retained at the most recent rollover"
+          }
+        >
+          <dt>{allChats ? "Rollover footprint" : "Kept at last rollover"}</dt>
+          <dd>{estimate(allChats ? archive.footprint : archive.kept)}</dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
 function RunningStats({
   rows,
   stats,
@@ -278,111 +405,10 @@ function RunningStats({
   allChats: boolean;
 }) {
   const archive = archiveTotals(rows, allChats);
-  let attempts = 0,
-    delivered = 0;
-  for (const s of rows) {
-    attempts += s.gatewayAttempts ?? 0;
-    delivered += s.gatewayDelivered ?? 0;
-  }
-  const rate = attempts ? (100 * delivered) / attempts : null;
-  const estimate = (value: number | null) =>
-    value == null ? "—" : (value ? "≈" : "") + fmt(value);
   return (
     <div className={styles.metrics}>
-      <section aria-label="CCR retrieval">
-        <h4>
-          <Layers aria-hidden="true" />
-          CCR retrieval
-        </h4>
-        <div
-          className={styles.hero}
-          title="Delivery confirms that archive text reached the model. Answer accuracy is measured separately."
-        >
-          <svg
-            width="48"
-            height="48"
-            viewBox="0 0 52 52"
-            role="img"
-            aria-label={rate == null ? "No CCR lookups yet" : percent(rate) + " CCR delivery rate"}
-          >
-            <circle
-              cx="26"
-              cy="26"
-              r="21"
-              fill="none"
-              stroke="currentColor"
-              opacity=".14"
-              strokeWidth="6"
-            />
-            {delivered > 0 && (
-              <circle
-                cx="26"
-                cy="26"
-                r="21"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="6"
-                pathLength="100"
-                strokeDasharray={String(rate) + " 100"}
-                transform="rotate(-90 26 26)"
-              />
-            )}
-          </svg>
-          <div>
-            <strong>{percent(rate)}</strong>
-            <small>Delivery rate</small>
-          </div>
-        </div>
-        <dl>
-          <div>
-            <dt>{allChats ? "Latest tags" : "Live tags"}</dt>
-            <dd>{fmt(archive.tags)}</dd>
-          </div>
-          <div>
-            <dt>Lookups</dt>
-            <dd>{fmt(attempts)}</dd>
-          </div>
-          <div title={fmt(attempts - delivered) + " missed lookups"}>
-            <dt>Delivered</dt>
-            <dd>{fmt(delivered)}</dd>
-          </div>
-        </dl>
-      </section>
-      <section aria-label="Archive compression">
-        <h4>
-          <Database aria-hidden="true" />
-          Archive compression
-        </h4>
-        <div
-          className={styles.hero}
-          title="Estimated original tokens represented by the current rollover references"
-        >
-          <div>
-            <strong>{estimate(archive.stored)}</strong>
-            <small>Original tokens stored</small>
-          </div>
-        </div>
-        <dl>
-          <div>
-            <dt>Compression</dt>
-            <dd>{archive.ratio == null ? "—" : archive.ratio.toFixed(1) + "×"}</dd>
-          </div>
-          <div>
-            <dt>Space saved</dt>
-            <dd>{percent(archive.reduction)}</dd>
-          </div>
-          <div
-            title={
-              allChats
-                ? "Tokens occupied by rollover references across identified chats"
-                : "Active tokens retained at the most recent rollover"
-            }
-          >
-            <dt>{allChats ? "Rollover footprint" : "Kept at last rollover"}</dt>
-            <dd>{estimate(allChats ? archive.footprint : archive.kept)}</dd>
-          </div>
-        </dl>
-      </section>
+      <RetrievalStats rows={rows} archive={archive} allChats={allChats} />
+      <ArchiveStats archive={archive} allChats={allChats} />
       <section aria-label="KV cache">
         <h4>
           <Cpu aria-hidden="true" />
@@ -413,47 +439,11 @@ function RunningStats({
   );
 }
 
-function Gauge({
-  sample: s,
-  label = "Latest request",
-  rows,
-}: {
-  sample: Sample;
-  label?: string;
-  rows: Sample[];
-}) {
-  const bar = contextBar(s);
-  const saved = archiveSavings(s, rows);
-  const limit = s.limit && s.limit > 0 ? s.limit : null;
-  const effective = limit != null && saved != null ? limit + saved : null;
-  const share = (tokens: number | null) =>
-    limit && tokens != null ? <span>{percent((100 * tokens) / limit)}</span> : null;
-  const effectiveHint =
-    effective != null && saved != null && bar.rollover != null
-      ? fmt(saved + bar.rollover) +
-        " original archived tokens + " +
-        fmt(bar.active) +
-        " active + " +
-        fmt(bar.free) +
-        " free. Estimated capacity including referenced history."
-      : "Effective capacity unavailable for this sample";
+type Bar = ReturnType<typeof contextBar>;
+function GaugeTrack({ s, bar }: { s: Sample; bar: Bar }) {
+  const packed = s.packedGroups ?? (s.packedReferences ? 1 : 0);
   return (
-    <div>
-      <div className={styles.top}>
-        <div>
-          <small>{label}</small>
-          <h3>{s.model}</h3>
-          <span>
-            {s.provider} · {new Date(s.at).toLocaleString()}
-          </span>
-        </div>
-        <div className={styles.right}>
-          <strong>
-            {fmt(bar.used)} <span>/ {fmt(s.limit)}</span>
-          </strong>
-          <span>{bar.measured ? "provider-reported prompt tokens" : "estimated input tokens"}</span>
-        </div>
-      </div>
+    <>
       {s.limit ? (
         <div
           role="img"
@@ -474,9 +464,7 @@ function Gauge({
               className={styles.segment}
               style={{ width: g.width + "%", backgroundColor: segmentColor(i) }}
               title={
-                (i < (s.packedGroups ?? (s.packedReferences ? 1 : 0))
-                  ? "Packed rollover "
-                  : "Rollover ") +
+                (i < packed ? "Packed rollover " : "Rollover ") +
                 (i + 1) +
                 " · ≈" +
                 fmt(g.tokens) +
@@ -508,57 +496,125 @@ function Gauge({
           {bar.groups.map((g, i) => (
             <li key={i}>
               <b style={{ backgroundColor: segmentColor(i) }}>
-                {i < (s.packedGroups ?? (s.packedReferences ? 1 : 0))
-                  ? "P" + (i + 1)
-                  : "R" + (i + 1)}
+                {i < packed ? "P" + (i + 1) : "R" + (i + 1)}
               </b>
               ≈{fmt(g.tokens)}
             </li>
           ))}
         </ol>
       )}
-      <div className={styles.grid}>
-        <div title={reason[s.reason] ?? "Rollover"}>
-          <small>
-            <b className={styles.saved} />
-            Rollover space
-          </small>
-          <strong>
-            {bar.rollover ? "≈" : ""}
-            {fmt(bar.rollover)}
-            {share(bar.rollover)}
-          </strong>
-        </div>
+    </>
+  );
+}
+function WindowBreakdown({
+  s,
+  bar,
+  limit,
+  saved,
+}: {
+  s: Sample;
+  bar: Bar;
+  limit: number | null;
+  saved: number | null;
+}) {
+  const effective = limit != null && saved != null ? limit + saved : null;
+  const share = (tokens: number | null) =>
+    limit && tokens != null ? <span>{percent((100 * tokens) / limit)}</span> : null;
+  const effectiveHint = capacityHint(effective, saved, bar);
+  return (
+    <div className={styles.grid}>
+      <div title={reason[s.reason] ?? "Rollover"}>
+        <small>
+          <b className={styles.saved} />
+          Rollover space
+        </small>
+        <strong>
+          {bar.rollover ? "≈" : ""}
+          {fmt(bar.rollover)}
+          {share(bar.rollover)}
+        </strong>
+      </div>
+      <div>
+        <small>
+          <b className={styles.used} />
+          Active context
+        </small>
+        <strong>
+          {bar.rollover ? "≈" : ""}
+          {fmt(bar.active)}
+          {share(bar.active)}
+        </strong>
+      </div>
+      <div>
+        <small>
+          <b className={styles.free} />
+          Remaining free
+        </small>
+        <strong>
+          {fmt(bar.free)}
+          {share(bar.free)}
+        </strong>
+      </div>
+      <div className={styles.effective} title={effectiveHint}>
+        <small>Effective window</small>
+        <strong>
+          {saved && effective != null ? "≈" : ""}
+          {fmt(effective)}
+          {effective != null && limit && <span>{(effective / limit).toFixed(2)}×</span>}
+        </strong>
+      </div>
+    </div>
+  );
+}
+function capacityHint(effective: number | null, saved: number | null, bar: Bar) {
+  return effective != null && saved != null && bar.rollover != null
+    ? fmt(saved + bar.rollover) +
+        " original archived tokens + " +
+        fmt(bar.active) +
+        " active + " +
+        fmt(bar.free) +
+        " free. Estimated capacity including referenced history."
+    : "Effective capacity unavailable for this sample";
+}
+function Gauge({
+  sample: s,
+  label = "Latest request",
+  rows,
+}: {
+  sample: Sample;
+  label?: string;
+  rows: Sample[];
+}) {
+  const bar = contextBar(s);
+  const saved = archiveSavings(s, rows);
+  const limit = s.limit && s.limit > 0 ? s.limit : null;
+  return (
+    <div>
+      <div className={styles.top}>
         <div>
-          <small>
-            <b className={styles.used} />
-            Active context
-          </small>
-          <strong>
-            {bar.rollover ? "≈" : ""}
-            {fmt(bar.active)}
-            {share(bar.active)}
-          </strong>
+          <small>{label}</small>
+          <h3 className={styles.modelName}>
+            {s.model}
+            {s.goalCount != null && limit != null && (
+              <span>
+                Goals: {s.goalCount} / {limit >= 128000 ? "≈" : ""}
+                {fmt(s.goalMax ?? 1)}
+              </span>
+            )}
+          </h3>
+          <span>
+            {s.provider} · {new Date(s.at).toLocaleString()}
+          </span>
         </div>
-        <div>
-          <small>
-            <b className={styles.free} />
-            Remaining free
-          </small>
+        <div className={styles.right}>
           <strong>
-            {fmt(bar.free)}
-            {share(bar.free)}
+            {fmt(bar.used)} <span>/ {fmt(s.limit)}</span>
           </strong>
-        </div>
-        <div className={styles.effective} title={effectiveHint}>
-          <small>Effective window</small>
-          <strong>
-            {saved && effective != null ? "≈" : ""}
-            {fmt(effective)}
-            {effective != null && limit && <span>{(effective / limit).toFixed(2)}×</span>}
-          </strong>
+          <span>{bar.measured ? "provider-reported prompt tokens" : "estimated input tokens"}</span>
         </div>
       </div>
+      <GaugeTrack s={s} bar={bar} />
+      <WindowBreakdown s={s} bar={bar} limit={limit} saved={saved} />
       {s.compacted && <p className={styles.note}>Last-resort compaction attempted</p>}
     </div>
   );
@@ -679,20 +735,10 @@ export function ReportBody({
     </>
   );
 }
-export default function RolloverReport({
-  since,
-  manage = false,
-}: {
-  since: string;
-  manage?: boolean;
-}) {
-  const [saved, setSaved] = useState(false);
-
+function useReport(since: string) {
   const [samples, setSamples] = useState<Sample[]>([]);
   const [config, setConfig] = useState<Settings>();
-  const [error, setError] = useState(false),
-    [busy, setBusy] = useState(false),
-    [failed, setFailed] = useState(false);
+  const [error, setError] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [auto, setAuto] = useState(true);
   const [stamp, setStamp] = useState(0);
@@ -737,6 +783,13 @@ export default function RolloverReport({
       controller.abort();
     };
   }, [since, refresh, auto]);
+  return { samples, config, setConfig, error, setRefresh, auto, setAuto, stamp, loadedSince };
+}
+type Report = ReturnType<typeof useReport>;
+function useSaveSettings(manage: boolean, { config, setConfig, setRefresh }: Report) {
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false),
+    [failed, setFailed] = useState(false);
   const cfg = config?.contextRollover;
   async function save(form: HTMLFormElement) {
     const values = new FormData(form);
@@ -782,14 +835,151 @@ export default function RolloverReport({
       setBusy(false);
     }
   }
+  return { saved, setSaved, busy, failed, save };
+}
+function BasicFields({ cfg }: { cfg: Settings["contextRollover"] }) {
   return (
-    <section className={styles.panel} aria-label="Context rollover">
+    <>
+      <label>
+        <input type="checkbox" name="enabled" defaultChecked={cfg?.enabled} /> Enable rollover
+      </label>
+      <label>
+        Trigger %
+        <input
+          type="number"
+          name="trigger"
+          min={1}
+          max={100}
+          defaultValue={cfg?.triggerPercent ?? 90}
+          required
+        />
+      </label>
+      <label>
+        Keep recent %
+        <input
+          type="number"
+          name="keep"
+          min={1}
+          max={90}
+          defaultValue={cfg?.preserveRecentPercent ?? 10}
+          required
+        />
+      </label>
+      <label>
+        Minimum prior messages
+        <input
+          type="number"
+          name="min"
+          min={1}
+          max={100}
+          defaultValue={cfg?.minRetainedMessages ?? 2}
+          required
+        />
+      </label>
+    </>
+  );
+}
+function ArchiveFields({ cfg }: { cfg: Settings["contextRollover"] }) {
+  return (
+    <details className={styles.advanced}>
+      <summary>Archive size and model exclusions</summary>
+      <div>
+        <label>
+          Minimum archive (characters)
+          <input
+            type="number"
+            name="archive"
+            required
+            min={1}
+            max={1000000}
+            defaultValue={cfg?.minArchiveChars ?? 600}
+          />
+        </label>
+        <label>
+          Section limit (characters)
+          <input
+            type="number"
+            name="section"
+            required
+            min={1000}
+            max={1000000}
+            defaultValue={cfg?.maxArchiveSectionChars ?? 32000}
+          />
+        </label>
+        <label>
+          Excluded models
+          <textarea
+            name="exclude"
+            rows={2}
+            defaultValue={cfg?.excludedModelKeys?.join("\n") ?? ""}
+            placeholder="provider/model, one per line"
+          />
+        </label>
+      </div>
+    </details>
+  );
+}
+function RolloverSettings({ report, manage }: { report: Report; manage: boolean }) {
+  const { saved, setSaved, busy, failed, save } = useSaveSettings(manage, report);
+  const { config } = report;
+  if (!config) return null;
+  const cfg = config.contextRollover;
+  return (
+    <details open={manage || undefined} className={manage ? styles.manage : undefined}>
+      <summary>
+        Settings · Trigger {cfg?.triggerPercent ?? 90}% · Keep recent{" "}
+        {cfg?.preserveRecentPercent ?? 10}%
+      </summary>
+      <form
+        key={JSON.stringify(cfg)}
+        onChange={() => setSaved(false)}
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save(e.currentTarget);
+        }}
+      >
+        <BasicFields cfg={cfg} />
+        {manage && <ArchiveFields cfg={cfg} />}
+        <button disabled={busy}>{busy ? "Saving…" : "Apply settings"}</button>
+        {manage && saved && <span role="status">Settings saved</span>}
+      </form>
+      {manage && (
+        <p className={styles.note}>
+          Trigger sets when older turns can be archived. Keep recent reserves a share of the
+          previous active conversation, rounded up to whole turns. The incoming turn is separate. On
+          compatible authenticated chat requests the gateway supplies retrieval when history rolls
+          over.
+        </p>
+      )}
+      {!config.enabled && (
+        <p>
+          Global compression is disabled.{" "}
+          <a className="underline" href="/dashboard/context/settings">
+            Open compression settings
+          </a>{" "}
+          to enable it.
+        </p>
+      )}
+      {failed && (
+        <p role="alert">
+          Settings could not be saved. Check the values and your session, then try again.
+        </p>
+      )}
+    </details>
+  );
+}
+function ReportHeading({ report, manage }: { report: Report; manage: boolean }) {
+  const { auto, setAuto, setRefresh, config } = report;
+  const cfg = config?.contextRollover;
+  const off = !!config && !(config.grevCachingEnabled ?? cfg?.enabled);
+  return (
+    <>
       <div className={styles.top}>
         <h2>
           Context rollover{" "}
           <span className={styles.badge}>
             {config
-              ? config.grevCachingEnabled === false
+              ? off
                 ? "GrevCaching off"
                 : config.enabled
                   ? cfg?.enabled
@@ -812,7 +1002,7 @@ export default function RolloverReport({
           <button onClick={() => setRefresh((n) => n + 1)}>Refresh</button>
         </div>
       </div>
-      {config?.grevCachingEnabled === false && (
+      {off && (
         <p role="status">
           KV tracking and rollover are off. Previous reports and settings are retained.{" "}
           <a className="underline" href="/dashboard/context/settings">
@@ -820,121 +1010,22 @@ export default function RolloverReport({
           </a>
         </p>
       )}
-      {config && (
-        <details open={manage || undefined} className={manage ? styles.manage : undefined}>
-          <summary>
-            Settings · Trigger {cfg?.triggerPercent ?? 90}% · Keep recent{" "}
-            {cfg?.preserveRecentPercent ?? 10}%
-          </summary>
-          <form
-            key={JSON.stringify(cfg)}
-            onChange={() => setSaved(false)}
-            onSubmit={(e) => {
-              e.preventDefault();
-              void save(e.currentTarget);
-            }}
-          >
-            <label>
-              <input type="checkbox" name="enabled" defaultChecked={cfg?.enabled} /> Enable rollover
-            </label>
-            <label>
-              Trigger %
-              <input
-                type="number"
-                name="trigger"
-                min={1}
-                max={100}
-                defaultValue={cfg?.triggerPercent ?? 90}
-                required
-              />
-            </label>
-            <label>
-              Keep recent %
-              <input
-                type="number"
-                name="keep"
-                min={1}
-                max={90}
-                defaultValue={cfg?.preserveRecentPercent ?? 10}
-                required
-              />
-            </label>
-            <label>
-              Minimum prior messages
-              <input
-                type="number"
-                name="min"
-                min={1}
-                max={100}
-                defaultValue={cfg?.minRetainedMessages ?? 2}
-                required
-              />
-            </label>
-            {manage && (
-              <details className={styles.advanced}>
-                <summary>Archive size and model exclusions</summary>
-                <div>
-                  <label>
-                    Minimum archive (characters)
-                    <input
-                      type="number"
-                      name="archive"
-                      required
-                      min={1}
-                      max={1000000}
-                      defaultValue={cfg?.minArchiveChars ?? 600}
-                    />
-                  </label>
-                  <label>
-                    Section limit (characters)
-                    <input
-                      type="number"
-                      name="section"
-                      required
-                      min={1000}
-                      max={1000000}
-                      defaultValue={cfg?.maxArchiveSectionChars ?? 32000}
-                    />
-                  </label>
-                  <label>
-                    Excluded models
-                    <textarea
-                      name="exclude"
-                      rows={2}
-                      defaultValue={cfg?.excludedModelKeys?.join("\n") ?? ""}
-                      placeholder="provider/model, one per line"
-                    />
-                  </label>
-                </div>
-              </details>
-            )}
-            <button disabled={busy}>{busy ? "Saving…" : "Apply settings"}</button>
-            {manage && saved && <span role="status">Settings saved</span>}
-          </form>
-          {manage && (
-            <p className={styles.note}>
-              Trigger sets when older turns can be archived. Keep recent reserves a share of the
-              previous active conversation, rounded up to whole turns. The incoming turn is
-              separate. On compatible authenticated chat requests the gateway supplies retrieval
-              when history rolls over.
-            </p>
-          )}
-          {!config.enabled && (
-            <p>
-              Global compression is disabled.{" "}
-              <a className="underline" href="/dashboard/context/settings">
-                Open compression settings
-              </a>{" "}
-              to enable it.
-            </p>
-          )}
-          {failed && (
-            <p role="alert">
-              Settings could not be saved. Check the values and your session, then try again.
-            </p>
-          )}
-        </details>
-      )}
+    </>
+  );
+}
+export default function RolloverReport({
+  since,
+  manage = false,
+}: {
+  since: string;
+  manage?: boolean;
+}) {
+  const report = useReport(since);
+  const { error, samples, stamp, loadedSince } = report;
+  return (
+    <section className={styles.panel} aria-label="Context rollover">
+      <ReportHeading manage={manage} report={report} />
+      <RolloverSettings manage={manage} report={report} />
       {error && (
         <p role="alert">Couldn’t refresh the report. Check your dashboard session and retry.</p>
       )}

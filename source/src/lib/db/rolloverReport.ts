@@ -2,6 +2,7 @@ import { getDbInstance } from "./core";
 
 export type Decision = "direct" | "fetch" | "other" | "unknown" | "followup" | "failed";
 export type Snapshot = {
+  working?: import("../../../open-sse/handlers/chatCore/workingContext.ts").WorkingStats;
   chatKey?: string; // Scoped fingerprint only, never the client session identifier.
   provider: string;
   model: string;
@@ -31,19 +32,8 @@ export type Result = {
   prompt: number | null;
   ttft: number | null;
 };
-export type Sample = Snapshot & Result & { at: number };
-let ready: unknown;
-function store() {
-  const db = getDbInstance();
-  if (db !== ready) {
-    db.exec(`CREATE TABLE IF NOT EXISTS rollover_samples (
-   seq INTEGER PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, at INTEGER NOT NULL,
-   snapshot TEXT NOT NULL, result TEXT
- )`);
-    ready = db;
-  }
-  return db;
-}
+export type Sample = Snapshot & Result & { at: number; goalCount?: number; goalMax?: number };
+const store = getDbInstance;
 // Keep only numeric measurements, model identifiers and classifications. No message bodies or hashes.
 export function beginSample(id: string, snapshot: Snapshot, at = Date.now()) {
   const db = store();
@@ -72,11 +62,27 @@ export function readRolloverReport(range: string, now = Date.now()): Sample[] {
     snapshot: string;
     result: string | null;
   }[];
-  return rows.map((row) => ({
-    ...JSON.parse(row.snapshot),
-    at: row.at,
-    ...(row.result
-      ? JSON.parse(row.result)
-      : { outcome: "unknown", cache: null, prompt: null, ttft: null }),
-  }));
+  return rows.map((row) => {
+    const sample = {
+      ...JSON.parse(row.snapshot),
+      at: row.at,
+      ...(row.result
+        ? JSON.parse(row.result)
+        : { outcome: "unknown", cache: null, prompt: null, ttft: null }),
+    };
+    // The dashboard only receives a count. Keep private call and memory details local.
+    const { working, objective: _objective, objectives: _objectives, ...visible } = sample;
+    if (working) {
+      const n = working.activeGoals ?? (working.active ? 1 : 0);
+      // Before the first registration assume 128 tokens per goal. Then use the
+      // measured combined footprint, including the original requests and notes.
+      const mean = n > 0 && working.goalTokens > 0 ? working.goalTokens / n : 128;
+      visible.goalCount = n;
+      visible.goalMax =
+        visible.limit >= 128000
+          ? Math.max(n, Math.floor((working.goalBudget ?? Math.floor(working.cap / 2)) / mean))
+          : 1;
+    }
+    return visible;
+  });
 }

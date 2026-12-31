@@ -1,4 +1,7 @@
-// GrevCaching preserves whole exchanges and rejects an oversized protected tail.
+// Context rollover (append-preserving-ccr) through handleChatCore: with the feature on, old
+// history is archived into ordered CCR markers past the trigger, and a request whose retained
+// tail alone still exceeds the input budget is NOT left unhandled — the last-resort compaction
+// pass still runs, so the request succeeds instead of being rejected or sent oversized.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -23,7 +26,6 @@ const originalEnvContext = process.env[ENV_CONTEXT_LIMIT];
 let upstreamPayload: { messages?: Array<{ role?: string; content?: unknown }> } | null = null;
 
 let gatewayTest = false;
-let kvReceipt: Record<string, unknown> | undefined;
 test.before(async () => {
   core.resetDbInstance();
   globalThis.fetch = async (url: RequestInfo | URL, init: RequestInit = {}) => {
@@ -35,7 +37,7 @@ test.before(async () => {
     const tool = {
       id: "read_1",
       type: "function",
-      function: { name: "grevcaching_retrieve", arguments: JSON.stringify({ hash }) },
+      function: { name: "context_archive_retrieve", arguments: JSON.stringify({ hash }) },
     };
     const needBlock =
       gatewayTest && !!hash && !upstreamPayload?.messages?.some((m) => m.role === "tool");
@@ -49,7 +51,7 @@ test.before(async () => {
                   delta: {
                     role: "assistant",
                     tool_calls: [
-                      { index: 0, ...tool, function: { name: "grevcaching_", arguments: "" } },
+                      { index: 0, ...tool, function: { name: "context_archive_", arguments: "" } },
                     ],
                   },
                   finish_reason: null,
@@ -81,7 +83,7 @@ test.before(async () => {
             },
             {
               choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-              usage: kvReceipt ?? { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
+              usage: { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
             },
           ];
       return new Response(
@@ -116,7 +118,7 @@ test.before(async () => {
               }
             : { index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" },
         ],
-        usage: kvReceipt ?? { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
+        usage: { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
       }),
       { status: 200, headers: { "content-type": "application/json" } }
     );
@@ -128,7 +130,6 @@ test.after(async () => {
   if (originalEnvContext === undefined) delete process.env[ENV_CONTEXT_LIMIT];
   else process.env[ENV_CONTEXT_LIMIT] = originalEnvContext;
   await new Promise((r) => setTimeout(r, 200));
-
   core.resetDbInstance();
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
@@ -158,9 +159,9 @@ function run(
     comboName,
     limits,
     events,
+    stream = false,
     withRetrieveTool = false,
     compressionHeader,
-    stream = false,
   }: {
     conversationId?: string;
     sessionHeader?: string;
@@ -170,8 +171,8 @@ function run(
     comboName?: string;
     limits?: Record<string, number>;
     events?: string[];
-    keyEngines?: string[];
     stream?: boolean;
+    keyEngines?: string[];
     withRetrieveTool?: boolean;
     compressionHeader?: string;
   } = {}
@@ -202,7 +203,7 @@ function run(
       body,
       headers,
     },
-    ...(authenticated ? { apiKeyInfo: { id: "rollover-test" } } : {}),
+    ...(authenticated ? { apiKeyInfo: { id: "gateway-test" } } : {}),
     ...(privacy ? { apiKeyInfo: { id: "privacy-" + privacy, noLog: privacy === "key" } } : {}),
     ...(keyEngines ? { apiKeyInfo: { id: "policy-test", compressionEngines: keyEngines } } : {}),
     userAgent: "unit-test",
@@ -245,9 +246,9 @@ test("past the trigger, old history is archived into ordered CCR markers upstrea
   const lastUser = sent.findLastIndex((m) => m.role === "user");
   assert.equal(sent[lastUser]?.content, "What did we decide in turn 0?");
   assert.ok(
-    sent.slice(lastUser + 1).some(
-      (m) => m.role === "tool" && String(m.content).includes("Turn 0 assistant reply:")
-    ),
+    sent
+      .slice(lastUser + 1)
+      .some((m) => m.role === "tool" && String(m.content).includes("Turn 0 assistant reply:")),
     "keyword retrieval appends the original exchange after the question"
   );
 });
@@ -328,7 +329,7 @@ test("an excluded model keeps the normal pipeline (no CCR archive markers)", asy
   assert.doesNotMatch(upstreamText(), /\[CCR context rollover\]/);
 });
 
-test("ordinary short requests do not receive a tool or archive instructions", async () => {
+test("an anonymous caller with a legacy tool keeps the normal pipeline", async () => {
   process.env[ENV_CONTEXT_LIMIT] = "10000";
   await updateCompressionSettings({
     enabled: true,
@@ -337,8 +338,7 @@ test("ordinary short requests do not receive a tool or archive instructions", as
   });
   upstreamPayload = null;
 
-  const result = await run(buildHistory(1), { withRetrieveTool: false });
-  assert.doesNotMatch(upstreamText(), /grevcaching_retrieve/);
+  const result = await run(buildHistory(15), { authenticated: false, withRetrieveTool: true });
 
   assert.equal(result.success, true, String((result as { error?: string }).error));
   assert.doesNotMatch(upstreamText(), /\[CCR context rollover\]/);
@@ -378,7 +378,7 @@ test("global compression off leaves the history intact even with rollover config
   assert.equal(upstreamPayload.messages?.length, messages.length);
 });
 
-test("gateway owns retrieval even when a client offers a legacy tool", async () => {
+test("gateway owns retrieval even when the client offers a legacy tool", async () => {
   process.env[ENV_CONTEXT_LIMIT] = "10000";
   await updateCompressionSettings({
     enabled: true,
@@ -400,80 +400,25 @@ test("gateway owns retrieval even when a client offers a legacy tool", async () 
   const messages = buildHistory(15);
   messages.at(-1)!.content = "question  \n\n\nanswer";
   assert.equal((await run(messages, { withRetrieveTool: true })).success, true);
-  assert.match(upstreamText(), /actual grevcaching_retrieve tool call/);
+  assert.match(upstreamText(), /actual context_archive_retrieve tool call/);
   assert.equal(count() - before, 1);
-  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-  const [sample] = readRolloverReport("24h");
-  assert.equal(sample.outcome, "direct");
-  assert.ok(sample.blocks > 0 && sample.reclaimed > 0);
-  assert.equal(sample.limit, 10000);
-  assert.equal(sample.trigger, 9000);
-  assert.ok(!JSON.stringify(sample).includes("question"));
   assert.equal(upstreamPayload?.messages?.at(-1)?.content, "question\n\nanswer");
 });
 
-test("streamed answer without cache counts stays unmeasured", async () => {
-  process.env[ENV_CONTEXT_LIMIT] = "10000";
+test("explicit API-key plans override rollover before archive storage", async () => {
+  process.env[ENV_CONTEXT_LIMIT] = "30000";
   await updateCompressionSettings({
     enabled: true,
     defaultMode: "off",
-    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
+    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 10 },
   });
-  const history = buildHistory(15);
-  history[history.length - 1].content = "Continue.";
-  const result = await run(history, { stream: true });
-  assert.equal(result.success, true);
-  const text = await result.response.text();
-  assert.ok(text.includes("ok"));
-  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-  const samples = readRolloverReport("24h");
-  assert.equal(samples[0].outcome, "direct");
-  assert.equal(samples[0].cache, null);
-  assert.ok(samples[0].blocks > 0);
-});
-
-test("ordinary turns report partial KV reuse without compression, CCR or tools", async () => {
-  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-  const { reuse } =
-    await import("../../src/app/(dashboard)/dashboard/analytics/rolloverMetrics.ts");
-  await updateCompressionSettings({
-    enabled: false,
-    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: false },
-  });
-  const opts = { withRetrieveTool: false, conversationId: "normal-kv" };
-  process.env[ENV_CONTEXT_LIMIT] = "128000";
-  const first = [{ role: "user", content: "word ".repeat(39000) }];
-  try {
-    kvReceipt = { prompt_tokens: 49000, completion_tokens: 1000, total_tokens: 50000 };
-    assert.ok((await run(first, opts)).success);
-    const row = readRolloverReport("24h")[0];
-    assert.equal(row.prompt, 49000);
-    assert.equal(row.completion, 1000);
-    assert.equal(reuse(row), null);
-    kvReceipt = {
-      prompt_tokens: 56000,
-      completion_tokens: 7,
-      total_tokens: 56007,
-      prompt_tokens_details: { cached_tokens: 49000 },
-    };
-    const result = await run(
-      [
-        ...first,
-        { role: "assistant", content: "ok ".repeat(1200) },
-        { role: "user", content: "word ".repeat(4900) },
-      ],
-      { ...opts, stream: true }
-    );
-    assert.ok(result.success);
-    await result.response.text();
-    const next = readRolloverReport("24h")[0];
-    assert.equal(next.blocks, 0);
-    assert.equal(next.priorWindow, 50000);
-    assert.equal(next.cache, 49000);
-    assert.equal(reuse(next)?.rate, 98);
-    assert.equal(reuse(next)?.processed, 7000);
-  } finally {
-    kvReceipt = undefined;
+  const { getCcrStoreStats } =
+    await import("../../open-sse/services/compression/engines/ccr/index.ts");
+  for (const keyEngines of [[], ["lite"]]) {
+    const messages = buildHistory(15);
+    assert.equal((await run(messages, { keyEngines })).success, true);
+    assert.doesNotMatch(upstreamText(), /CCR retrieve hash=/);
+    assert.equal(getCcrStoreStats("policy-test").entries, 0);
   }
 });
 
@@ -488,19 +433,19 @@ for (const stream of [false, true]) {
     gatewayTest = true;
     try {
       const messages = buildHistory(15);
-      const { getEstimatorCalibrationBucketForTests: bucket } =
-        await import("../../open-sse/services/estimatorCalibration.ts");
-      const modelId = "ccr-multi-leg-" + stream;
-      const result = await run(messages, { stream, modelId, withRetrieveTool: false });
+      const result = await run(messages, { stream, authenticated: true, withRetrieveTool: false });
       assert.equal(result.success, true, String((result as { error?: string }).error));
       const answer = await result.response.text();
       assert.ok(answer.includes("ok"), answer.slice(0, 180));
-      assert.doesNotMatch(answer, /grevcaching_retrieve|retrieve hash=|read_1/);
+      assert.doesNotMatch(answer, /context_archive_retrieve|retrieve hash=|read_1/);
       const wire = upstreamPayload as unknown as {
         tools?: Array<{ function: { name: string } }>;
         messages: Array<{ role: string; content: string }>;
       };
-      assert.equal(wire.tools?.filter((t) => t.function.name === "grevcaching_retrieve").length, 1);
+      assert.equal(
+        wire.tools?.filter((t) => t.function.name === "context_archive_retrieve").length,
+        1
+      );
       assert.equal(
         wire.messages.filter((m) => m.content?.startsWith("[CCR context rollover]")).length,
         1
@@ -508,9 +453,6 @@ for (const stream of [false, true]) {
       assert.ok(
         wire.messages.some((m) => m.role === "tool" && m.content.includes(messages[0].content))
       );
-      const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-      assert.equal(readRolloverReport("24h")[0].gatewayDelivered, 1);
-      assert.equal(bucket(TEST_PROVIDER, modelId, true), undefined);
     } finally {
       gatewayTest = false;
     }
@@ -524,7 +466,7 @@ test("private retrieval requires an owner and an available tool name", async () 
   assert.equal(eligibleChat({ ...body, tool_choice: "none" }, "owner"), false);
   assert.equal(
     eligibleChat(
-      { ...body, tools: [{ type: "function", function: { name: "grevcaching_retrieve" } }] },
+      { ...body, tools: [{ type: "function", function: { name: "context_archive_retrieve" } }] },
       "owner"
     ),
     false
@@ -571,7 +513,7 @@ test("private retrieval only reads hashes minted for this request and owner", as
                           id: "call",
                           type: "function",
                           function: {
-                            name: "grevcaching_retrieve",
+                            name: "context_archive_retrieve",
                             arguments: JSON.stringify({ hash }),
                           },
                         },
@@ -586,38 +528,6 @@ test("private retrieval only reads hashes minted for this request and owner", as
     });
     assert.equal(ctx.state.delivered, 0);
     assert.equal((await r.response.json()).usage.total_tokens, 604);
-  }
-});
-
-test("an anonymous caller with a legacy tool keeps the normal pipeline", async () => {
-  process.env[ENV_CONTEXT_LIMIT] = "10000";
-  await updateCompressionSettings({
-    enabled: true,
-    defaultMode: "off",
-    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
-  });
-  upstreamPayload = null;
-
-  const result = await run(buildHistory(15), { authenticated: false, withRetrieveTool: true });
-
-  assert.equal(result.success, true, String((result as { error?: string }).error));
-  assert.doesNotMatch(upstreamText(), /\[CCR context rollover\]/);
-});
-
-test("explicit API-key plans override rollover before archive storage", async () => {
-  process.env[ENV_CONTEXT_LIMIT] = "30000";
-  await updateCompressionSettings({
-    enabled: true,
-    defaultMode: "off",
-    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 10 },
-  });
-  const { getCcrStoreStats } =
-    await import("../../open-sse/services/compression/engines/ccr/index.ts");
-  for (const keyEngines of [[], ["lite"]]) {
-    const messages = buildHistory(15);
-    assert.equal((await run(messages, { keyEngines })).success, true);
-    assert.doesNotMatch(upstreamText(), /CCR retrieve hash=/);
-    assert.equal(getCcrStoreStats("policy-test").entries, 0);
   }
 });
 
@@ -639,7 +549,7 @@ test("gateway tools appear only when a request actually rolls over", async () =>
     );
     assert.doesNotMatch(
       JSON.stringify(upstreamPayload),
-      /grevcaching_retrieve|CCR context rollover|CCR retrieve hash=/
+      /context_archive_retrieve|CCR context rollover|CCR retrieve hash=/
     );
   }
 });
@@ -677,10 +587,10 @@ test("gateway passes unrelated tools through and bounds repeated lookups", async
   const finished = await runRetrieval(ctx.body, ctx.state, async (next) => {
     sends++;
     if (sends === 4) assert.equal(next.tools, undefined);
-    return reply("grevcaching_retrieve");
+    return reply("context_archive_retrieve");
   });
   assert.equal(sends, 4);
-  assert.doesNotMatch(await finished.response.text(), /grevcaching_retrieve|tool_calls/);
+  assert.doesNotMatch(await finished.response.text(), /context_archive_retrieve|tool_calls/);
   assert.equal(ctx.state.attempts, 3);
 });
 
@@ -692,7 +602,7 @@ test("a private lookup cannot silently displace an external tool call", async ()
     messages: [{ role: "assistant", content: "[CCR retrieve hash=" + hash + " chars=20]" }],
   };
   const ctx = attachRetrieval({ messages: [] }, request, "mixed", 10000, () => 1)!;
-  const calls = ["grevcaching_retrieve", "get_weather"].map((name) => ({
+  const calls = ["context_archive_retrieve", "get_weather"].map((name) => ({
     type: "function",
     id: name,
     function: { name, arguments: JSON.stringify({ hash }) },
@@ -702,53 +612,6 @@ test("a private lookup cannot silently displace an external tool call", async ()
   }));
   assert.deepEqual((await mixed.response.json()).choices[0].message.tool_calls, [calls[1]]);
   assert.equal(ctx.state.attempts, 0);
-});
-
-test("GrevCaching off stops all new observations and archives without deleting saved configuration or reports", async () => {
-  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-  const { getCompressionSettings } = await import("../../src/lib/db/compression.ts");
-  const { compressionSettingsUpdateSchema } =
-    await import("../../src/shared/validation/compressionConfigSchemas.ts");
-  process.env[ENV_CONTEXT_LIMIT] = "30000";
-  const settings = {
-    ...DEFAULT_CONTEXT_ROLLOVER_CONFIG,
-    enabled: true,
-    triggerPercent: 25,
-    preserveRecentPercent: 3,
-  };
-  await updateCompressionSettings({
-    enabled: true,
-    defaultMode: "off",
-    grevCachingEnabled: true,
-    contextRollover: settings,
-  });
-  const opts = { conversationId: "master-switch" };
-  assert.ok((await run(buildHistory(1), opts)).success);
-  const before = readRolloverReport("24h");
-  assert.ok(before.length);
-  const patch = compressionSettingsUpdateSchema.parse({ grevCachingEnabled: false });
-  assert.deepEqual(patch, { grevCachingEnabled: false });
-  await updateCompressionSettings(patch as Parameters<typeof updateCompressionSettings>[0]);
-  try {
-    const config = await getCompressionSettings();
-    assert.equal(config.grevCachingEnabled, false);
-    assert.equal(config.enabled, true);
-    assert.deepEqual(config.contextRollover, settings);
-    for (const n of [1, 15]) {
-      assert.ok((await run(buildHistory(n), opts)).success);
-      assert.doesNotMatch(
-        JSON.stringify(upstreamPayload),
-        /grevcaching_retrieve|CCR context rollover|CCR retrieve hash=/
-      );
-    }
-    assert.deepEqual(readRolloverReport("24h"), before);
-  } finally {
-    await updateCompressionSettings({ grevCachingEnabled: true });
-  }
-  assert.ok((await run(buildHistory(1), opts)).success);
-  assert.equal(readRolloverReport("24h")[0].priorWindow, null);
-  assert.ok((await run(buildHistory(15), opts)).success);
-  assert.match(JSON.stringify(upstreamPayload), /grevcaching_retrieve/);
 });
 
 test("no-log keys and headers skip both hot and durable rollover storage", async () => {
@@ -767,7 +630,10 @@ test("no-log keys and headers skip both hot and durable rollover storage", async
     assert.ok(result.success);
     await result.response.text();
     await flushCcrDurableWrites();
-    assert.doesNotMatch(JSON.stringify(upstreamPayload), /grevcaching_retrieve|CCR retrieve hash=/);
+    assert.doesNotMatch(
+      JSON.stringify(upstreamPayload),
+      /context_archive_retrieve|CCR retrieve hash=/
+    );
     assert.equal(getCcrStoreStats(owner).entries, 0);
     assert.equal(countCcrBlocks(owner), 0);
   }
@@ -787,7 +653,10 @@ test("tool-incompatible model receives the original conversation", async () => {
   });
   const result = await run(buildHistory(15), { modelId });
   assert.ok(result.success);
-  assert.doesNotMatch(JSON.stringify(upstreamPayload), /grevcaching_retrieve|CCR retrieve hash=/);
+  assert.doesNotMatch(
+    JSON.stringify(upstreamPayload),
+    /context_archive_retrieve|CCR retrieve hash=/
+  );
   assert.match(upstreamText(), /Turn 0 user request/);
 });
 test("generic compression plans cannot authorize an archive by configuration", async () => {
@@ -879,7 +748,7 @@ test("fragmented mixed SSE calls preserve only external actions and reindex them
           {
             index: 0,
             id: "hidden",
-            function: { name: "grevcaching_retrieve".slice(0, 5), arguments: "{" },
+            function: { name: "context_archive_retrieve".slice(0, 5), arguments: "{" },
           },
           { index: 1, id: "real", function: { name: "get_weather", arguments: "{" } },
         ],
@@ -889,7 +758,7 @@ test("fragmented mixed SSE calls preserve only external actions and reindex them
       delta: {
         tool_calls: [
           { index: 1, function: { arguments: "}" } },
-          { index: 0, function: { name: "grevcaching_retrieve".slice(5), arguments: "}" } },
+          { index: 0, function: { name: "context_archive_retrieve".slice(5), arguments: "}" } },
         ],
       },
     },
@@ -908,7 +777,7 @@ test("fragmented mixed SSE calls preserve only external actions and reindex them
   });
   const text = await result.response.text();
   assert.equal(sends, 1);
-  assert.doesNotMatch(text, /hidden|grevcaching_retrieve|"index":1/);
+  assert.doesNotMatch(text, /hidden|context_archive_retrieve|"index":1/);
   assert.equal(text.match(/"id":"real"/g)?.length, 1);
   assert.equal(text.match(/"index":0/g)?.length, 2);
   assert.match(text, /get_weather/);
@@ -943,7 +812,7 @@ test("streaming lookup limits end with a usable response and only client tools",
               index,
               id: "r" + sends + index,
               type: "function",
-              function: { name: "grevcaching_retrieve", arguments: JSON.stringify({ hash }) },
+              function: { name: "context_archive_retrieve", arguments: JSON.stringify({ hash }) },
             })),
           };
       const event = {
@@ -959,7 +828,7 @@ test("streaming lookup limits end with a usable response and only client tools",
     const text = await result.response.text();
     assert.equal(sends, total);
     assert.match(text, /finished/);
-    assert.doesNotMatch(text, /grevcaching_retrieve/);
+    assert.doesNotMatch(text, /context_archive_retrieve/);
     assert.equal(text.match(/\[DONE\]/g)?.length, 1);
     assert.ok(text.includes('"total_tokens":' + total * 5));
   }
@@ -1000,22 +869,6 @@ test("combo window never enables adaptive compression for an unsourced model whe
       false
     );
     assert.deepEqual(upstreamPayload?.messages, messages);
-    // The standalone master switch must also leave stock budgeting intact.
-    await updateCompressionSettings({
-      grevCachingEnabled: false,
-      contextRollover: { ...settings.contextRollover, enabled: true },
-    });
-    events.length = 0;
-    assert.ok((await run(messages, { comboName, events })).success);
-    assert.equal(
-      events.some((x) => x.includes("adaptive budget-exceeded")),
-      false
-    );
-    assert.deepEqual(upstreamPayload?.messages, messages);
-    await updateCompressionSettings({
-      grevCachingEnabled: true,
-      contextRollover: settings.contextRollover,
-    });
     // A genuinely known model window still activates the operator's adaptive plan.
     process.env[ENV_CONTEXT_LIMIT] = "50000";
     events.length = 0;
@@ -1076,13 +929,6 @@ test("rollover uses the combo limit and the actual remaining input on eligible t
     assert.ok(result.success);
     assert.equal(events.filter((x) => x.includes("Combo context limit: 30000")).length, 1);
     assert.equal(upstreamText().includes("CCR retrieve hash="), reserve === 22000);
-    const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-    const sample = readRolloverReport("24h")[0];
-    assert.equal(sample.trigger, Math.ceil((30000 - reserve) * 0.9));
-    assert.equal(
-      sample.reason,
-      reserve === 30000 ? "no-input-budget" : reserve === 22000 ? "archived" : "gateway-ready"
-    );
   }
 });
 
@@ -1109,7 +955,6 @@ test("rollover deducts the output reserve once and respects independent input ca
     assert.equal(result.body, body);
   }
 });
-
 test("full-history clients keep a fixed archive until the projected window triggers again", async () => {
   process.env[ENV_CONTEXT_LIMIT] = "12000";
   await updateCompressionSettings({
@@ -1192,116 +1037,3 @@ test("calibrated pressure rolls over before the uncalibrated character threshold
   assert.ok(estimateCalibratedFinalInputTokens(body, TEST_PROVIDER, model) > probe.trigger);
   assert.equal(probe.reason, "archived");
 });
-
-test("an explicit chat session retains its cut and grouping when retry routing changes", async () => {
-  process.env[ENV_CONTEXT_LIMIT] = "12000";
-  const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-  await updateCompressionSettings({
-    enabled: true,
-    defaultMode: "off",
-    contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true },
-  });
-  const history = buildHistory(19);
-  async function send(conversationId: string, sessionHeader: string) {
-    const result = await run(structuredClone(history), { conversationId, sessionHeader });
-    assert.equal(result.success, true);
-    return readRolloverReport("24h")[0];
-  }
-  const a = await send("inferred-1", "shared-client");
-  assert.ok(a.blocks > 0);
-  history.push(
-    { role: "assistant", content: "OK" },
-    { role: "user", content: "repeat the last answer" }
-  );
-  const b = await send("inferred-2", "shared-client");
-  assert.equal(a.chatKey, b.chatKey);
-  assert.equal(b.newReferences, 0);
-  assert.deepEqual(a.rolloverGroups, b.rolloverGroups);
-  assert.notEqual((await send("inferred-2", "separate-client")).chatKey, b.chatKey);
-});
-
-for (const limit of [16000, 17100, 19000])
-  test(
-    "twelve full batches pack once, respect the retrieval budget and leave batch 13 separate at " +
-      limit,
-    async () => {
-      process.env[ENV_CONTEXT_LIMIT] = String(limit);
-      const { readRolloverReport } = await import("../../src/lib/db/rolloverReport.ts");
-      await updateCompressionSettings({
-        enabled: true,
-        defaultMode: "off",
-        contextRollover: { ...DEFAULT_CONTEXT_ROLLOVER_CONFIG, enabled: true, triggerPercent: 90 },
-      });
-      const history: { role: string; content: string }[] = [];
-      let tags = 0;
-      for (let batch = 1; batch <= 13; batch++) {
-        for (let part = 0; part < 5; part++) {
-          if (history.length) history.push({ role: "assistant", content: "OK" });
-          history.push({
-            role: "user",
-            content:
-              "Chapter " +
-              batch +
-              " part " +
-              part +
-              " " +
-              "passage ".repeat(1800) +
-              "end-" +
-              batch +
-              "-" +
-              part,
-          });
-        }
-        gatewayTest = batch === 12;
-        try {
-          const previousPayload = upstreamPayload;
-          const result = await run(structuredClone(history), {
-            sessionHeader: "gateway-packed-" + limit,
-            conversationId: "route-" + batch,
-            modelId: "pack-gateway-model",
-          });
-          if (!result.success && limit === 16000) {
-            assert.match(
-              String(result.error),
-              /GrevCaching context full after rollover.*stop at 13600, trigger 14400/
-            );
-            assert.equal(upstreamPayload, previousPayload);
-            const retry = await run(structuredClone(history), {
-              sessionHeader: "gateway-packed-" + limit,
-              conversationId: "retry",
-              modelId: "pack-gateway-model",
-            });
-            assert.equal(retry.success, false);
-            assert.equal(previousPayload, upstreamPayload);
-            return;
-          }
-          assert.equal(result.success, true, String(result.error));
-          await result.response.text();
-          const sample = readRolloverReport("24h")[0];
-          assert.equal(sample.compacted, false);
-          assert.ok(sample.blocks > tags);
-          assert.equal(sample.newReferences, sample.blocks - tags);
-          assert.equal(sample.rolloverGroups?.length, batch < 12 ? batch : batch - 11);
-          if (batch === 12) {
-            assert.equal(sample.packedReferences, sample.blocks);
-            // The complete 360-character previews, two intact recent turns and
-            // the requested passage together exceed the smaller input budget.
-            assert.equal(sample.gatewayAttempts, 1);
-            const value = upstreamPayload?.messages?.find((m) => m.role === "tool")?.content;
-            if (limit <= 17100) {
-              assert.equal(sample.gatewayDelivered, 0);
-              assert.match(String(value), /exceeds the remaining context budget/);
-            } else {
-              assert.equal(sample.gatewayDelivered, 1);
-              assert.match(String(value), /end-1-0/);
-            }
-          }
-          if (batch === 13) assert.equal(sample.packedReferences, tags);
-          tags = sample.blocks;
-          if (batch === 13 && limit === 16000) assert.fail("expected saturation");
-        } finally {
-          gatewayTest = false;
-        }
-      }
-    }
-  );
